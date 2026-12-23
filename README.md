@@ -43,13 +43,13 @@ The JSON Schemas are in [schemas/](schemas/) and the OpenAPI files in [openapi/]
 - **`@tjalve/minnex-licenses`**: the license check (unknown licenses, copyleft, missing credit, restricted content), third-party notices from pnpm, Vite, .NET, Electron, fonts and `third-party.json`, pack credit lines, and the `minnex-licenses` CLI. Offline, no runtime dependencies.
 - **`@tjalve/minnex-desktop`**: the desktop shell of every Minnex app: the Electron main process with its local server (a utility process or a program), the ready line, the token cookie, the sandbox, single instance, the crash screen, About from `notices.json`, the `minnex-<app>` CLI shim, the electron-builder base config (`app.minnex.<app>`, NSIS per user, dmg arm64, AppImage, deb) and the release scripts, with the example app `examples/hello`. Depends on `@tjalve/minnex-storage`; Electron is a peer dependency.
 
-Consume from a module repository as a git dependency, or as a `file:` dependency during local development:
+Consume from a module repository directly from this workspace or a pinned git checkout (these packages are not currently published to npm):
 
 ```bash
 pnpm add "@tjalve/minnex-storage@file:../minnex.core/packages/storage"
 ```
 
-`@tjalve/minnex-schema` is different: it depends on `@tjalve/minnex-sqlite` as `workspace:*`, so it installs only inside this workspace. A `file:` or git dependency from another repository fails with `ERR_PNPM_WORKSPACE_PKG_NOT_FOUND`. Use a released version instead: `pnpm pack` writes exact versions in place of `workspace:*`. Releases go through npm staged publishing; see [docs/releasing.md](docs/releasing.md).
+`@tjalve/minnex-schema` depends on `@tjalve/minnex-sqlite` as `workspace:*`, so when consuming it outside this workspace use `pnpm pack` (which rewrites `workspace:*` to exact versions) or vendor it via `pnpm` workspace tooling.
 
 ## Development
 
@@ -57,8 +57,6 @@ pnpm add "@tjalve/minnex-storage@file:../minnex.core/packages/storage"
 pnpm install
 pnpm test
 ```
-
-Releases use npm staged publishing only, with no direct publish. See [docs/releasing.md](docs/releasing.md).
 
 ## License
 
