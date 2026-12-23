@@ -41,7 +41,7 @@
     "test": "tsc -p tsconfig.json && vitest run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.1",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@tjalve/minnex-storage": "workspace:*",
     "zod": "4.6.7"
   },

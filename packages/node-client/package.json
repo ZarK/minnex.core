@@ -35,7 +35,7 @@
     "test": "node scripts/generate.mjs --check && tsc -p tsconfig.json && vitest run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.32.1",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@tjalve/minnex-storage": "workspace:*",
     "@tjalve/minnex-surfaces": "workspace:*"
   },
