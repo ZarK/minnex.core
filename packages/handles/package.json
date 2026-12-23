@@ -39,7 +39,7 @@
     "vitest": "4.1.11"
   },
   "dependencies": {
-    "libphonenumber-js": "1.13.15"
+    "libphonenumber-js": "1.13.18"
   },
   "publishConfig": {
     "access": "public"
