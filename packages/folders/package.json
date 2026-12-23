@@ -1,0 +1,50 @@
+{
+  "name": "@tjalve/minnex-folders",
+  "version": "0.1.0",
+  "description": "Minnex folders: list a folder without downloading online-only files, compare it with a journal of what was seen, plan an import with the online-only confirmation, find stable files, and watch for changes",
+  "license": "MIT",
+  "author": "Tjalve Aarflot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZarK/minnex.core.git",
+    "directory": "packages/folders"
+  },
+  "homepage": "https://github.com/ZarK/minnex.core/tree/main/packages/folders#readme",
+  "bugs": {
+    "url": "https://github.com/ZarK/minnex.core/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "minnex-folders": "dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tjalve/minnex-storage": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "typescript": "5.9.2",
+    "vitest": "4.1.11"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

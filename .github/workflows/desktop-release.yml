@@ -1,0 +1,892 @@
+name: Minnex desktop release
+
+# The release workflow of every Minnex desktop app. An app repository calls it from its own release workflow on a
+# v<X.Y.Z> tag (or a release candidate tag v<X.Y.Z>-rc.<N>), pinned by the full commit SHA of minnex.core:
+#
+#   uses: ZarK/minnex.core/.github/workflows/desktop-release.yml@<40-character SHA>
+#
+# The tools (minnex-desktop, minnex-licenses) come from minnex.core at that same commit: the jobs read the SHA from
+# job.workflow_sha, so one pin moves the workflow and its tools together. In minnex.core itself they are the packages of
+# the commit under test.
+#
+# What it does: Linux gates (version and tag, build, typecheck, tests); installers across all six CPU targets:
+# Windows NSIS (x64, arm64), macOS dmg (arm64, x64), and Linux AppImage, deb, rpm, and pacman .pkg.tar.zst (x64, arm64)
+# with deterministic PKGBUILD and app.asar verification; per-target SHA256SUMS; extracted build contents; clean-runner
+# smoke tests across Windows, macOS (arm64 native and x64 via arch -x86_64), Ubuntu (.deb and .AppImage), Fedora
+# (dnf install .rpm), and Arch Linux (pacman -U .pkg.tar.zst); and one checked SHA256SUMS.txt.
+#
+# RUNNER_PROFILE (github default, avrea, blacksmith) selects the five build runner OS/arch slots (linux-x64,
+# linux-arm64, win-x64, win-arm64, macos-arm64 building both osx-arm64 and osx-x64; blacksmith falls back to
+# windows-11-arm for win-arm64). Self-hosted release Mac override applies only to pushed release tags.
+
+on:
+  workflow_call:
+    inputs:
+      app-directory:
+        description: The folder of the app's minnex-desktop.config.mjs, relative to the repository root
+        type: string
+        required: true
+      artifact-base:
+        description: The installer name before -<version>, the product name with dots (for example Minnex.Photos)
+        type: string
+        required: true
+      release-directory:
+        description: The electron-builder output folder, relative to app-directory
+        type: string
+        default: release
+      node-version:
+        type: string
+        default: "24.12.0"
+      build:
+        description: Commands at the repository root after the install, in every job that packs or checks
+        type: string
+        default: pnpm build
+      typecheck:
+        type: string
+        default: ""
+      test:
+        type: string
+        default: ""
+      prepare:
+        description: Commands in app-directory before packing, after Electron is fetched (for example the license check and the notices); $MINNEX_CORE is the minnex.core tools folder
+        type: string
+        default: ""
+      linux-packages:
+        description: More Ubuntu packages for the Linux build, separated by spaces
+        type: string
+        default: ""
+      runner-profile:
+        description: "Runner pool profile: github (default), avrea, or blacksmith (defaults to vars.RUNNER_PROFILE or github)"
+        type: string
+        default: ""
+      macos-runner:
+        description: "github, or self-hosted for the release Mac on a v<X.Y.Z> tag push"
+        type: string
+        default: github
+      smoke-timeout:
+        description: Seconds an installed app may take to show its first page
+        type: number
+        default: 180
+      smoke-expect:
+        description: Text that the first page of the installed app must show (empty for no check)
+        type: string
+        default: ""
+    secrets:
+      APPLE_CERT_P12_B64:
+        description: Base64-encoded Developer ID Application PKCS#12 certificate bundle for macOS signing
+        required: false
+      APPLE_CERT_PASSWORD:
+        description: Password for APPLE_CERT_P12_B64
+        required: false
+      APPLE_API_KEY_B64:
+        description: Base64-encoded App Store Connect API .p8 key for Apple notarization
+        required: false
+      APPLE_API_KEY_ID:
+        description: App Store Connect API Key ID for Apple notarization
+        required: false
+      APPLE_API_ISSUER_ID:
+        description: App Store Connect Issuer ID for Apple notarization
+        required: false
+      APPLE_TEAM_ID:
+        description: Apple Developer Team ID matching the Developer ID Application certificate
+        required: false
+    outputs:
+      release:
+        description: "\"true\" for a push of a release tag, for the app's next jobs"
+        value: ${{ jobs.plan.outputs.release }}
+      tag:
+        description: The release tag, empty in a dry run
+        value: ${{ jobs.plan.outputs.tag }}
+      prerelease:
+        description: "\"true\" for a release candidate tag"
+        value: ${{ jobs.plan.outputs.prerelease }}
+      attested:
+        description: The result of the attestation job (success or skipped)
+        value: ${{ jobs.attest.result }}
+
+permissions: {}
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+
+jobs:
+  plan:
+    name: Plan (release or dry run, runner profile)
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      runner-profile: ${{ steps.plan.outputs.runner-profile }}
+      build-matrix: ${{ steps.plan.outputs.build-matrix }}
+      smoke-matrix: ${{ steps.plan.outputs.smoke-matrix }}
+    steps:
+      - name: Resolve release mode, RUNNER_PROFILE, and six-target matrices
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RUNNER_PROFILE: ${{ inputs.runner-profile }}
+          VAR_RUNNER_PROFILE: ${{ vars.RUNNER_PROFILE }}
+          MACOS_RUNNER: ${{ inputs.macos-runner }}
+        run: |
+          set -euo pipefail
+          release=false
+          tag=""
+          prerelease=false
+          if [ "$EVENT" = push ] && [ "$REF_TYPE" = tag ] && printf '%s' "$REF_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
+            release=true
+            tag="$REF_NAME"
+            case "$tag" in *-rc.*) prerelease=true ;; esac
+          fi
+
+          profile="${INPUT_RUNNER_PROFILE:-${VAR_RUNNER_PROFILE:-github}}"
+          case "$profile" in
+            github)
+              linux_x64='"ubuntu-24.04"'
+              linux_arm64='"ubuntu-24.04-arm"'
+              win_x64='"windows-2025"'
+              win_arm64='"windows-11-arm"'
+              macos_arm64='"macos-15"'
+              ;;
+            avrea)
+              linux_x64='"avrea-ubuntu-24.04-x64"'
+              linux_arm64='"avrea-ubuntu-24.04-arm64"'
+              win_x64='"avrea-windows-2025-x64"'
+              win_arm64='"avrea-windows-11-arm64"'
+              macos_arm64='"avrea-macos-15-arm64"'
+              ;;
+            blacksmith)
+              linux_x64='"blacksmith-4vcpu-ubuntu-2404"'
+              linux_arm64='"blacksmith-4vcpu-ubuntu-2404-arm"'
+              win_x64='"blacksmith-4vcpu-windows-2025"'
+              # Blacksmith does not offer Windows ARM64 runners; fall back to GitHub windows-11-arm.
+              win_arm64='"windows-11-arm"'
+              macos_arm64='"blacksmith-6vcpu-macos-15-arm64"'
+              ;;
+            *)
+              echo "::error::RUNNER_PROFILE must be github, avrea, or blacksmith (got '$profile')."
+              exit 1
+              ;;
+          esac
+
+          case "$MACOS_RUNNER" in
+            github) ;;
+            self-hosted)
+              # The release Mac builds only a pushed v<X.Y.Z> tag; every other run uses the profile runner.
+              if [ "$release" = true ]; then macos_arm64='["self-hosted","macOS","ARM64","minnex-release"]'; fi ;;
+            *)
+              echo "::error::macos-runner must be github or self-hosted."
+              exit 1
+              ;;
+          esac
+
+          build_matrix=$(printf '{"include":[{"id":"linux-x64","os":"linux","arch":"x64","target":"linux-x64","runs-on":%s},{"id":"linux-arm64","os":"linux","arch":"arm64","target":"linux-arm64","runs-on":%s},{"id":"windows-x64","os":"windows","arch":"x64","target":"win-x64","runs-on":%s},{"id":"windows-arm64","os":"windows","arch":"arm64","target":"win-arm64","runs-on":%s},{"id":"macos-arm64","os":"macos","arch":"arm64","target":"osx-arm64","runs-on":%s},{"id":"macos-x64","os":"macos","arch":"x64","target":"osx-x64","runs-on":%s}]}' \
+            "$linux_x64" "$linux_arm64" "$win_x64" "$win_arm64" "$macos_arm64" "$macos_arm64")
+
+          smoke_matrix='{"include":[{"id":"linux-x64","os":"linux","arch":"x64","target":"linux-x64","runs-on":"ubuntu-24.04"},{"id":"linux-arm64","os":"linux","arch":"arm64","target":"linux-arm64","runs-on":"ubuntu-24.04-arm"},{"id":"windows-x64","os":"windows","arch":"x64","target":"win-x64","runs-on":"windows-2025"},{"id":"windows-arm64","os":"windows","arch":"arm64","target":"win-arm64","runs-on":"windows-11-arm"},{"id":"macos-arm64","os":"macos","arch":"arm64","target":"osx-arm64","runs-on":"macos-15"},{"id":"macos-x64","os":"macos","arch":"x64","target":"osx-x64","runs-on":"macos-15"}]}'
+
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "runner-profile=$profile" >> "$GITHUB_OUTPUT"
+          echo "build-matrix=$build_matrix" >> "$GITHUB_OUTPUT"
+          echo "smoke-matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
+          echo "Release: $release${tag:+ ($tag, prerelease: $prerelease)}. Runner profile: $profile. macOS builds on $macos_arm64."
+
+  gates:
+    name: Gates (version, build, typecheck, tests)
+    needs: plan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch folders (never a real data folder)
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/scratch"
+          mkdir -p "$s"
+          for v in MINNEX_HOME MINNEX_ARCHIVE_HOME MINNEX_APPS_DIR MINNEX_PHOTOS_HOME MINNEX_PACKS_DIR MINNEX_LOCAL_ROOT MINNEX_SERVICES_DIR; do
+            echo "$v=$s/$v" >> "$GITHUB_ENV"
+          done
+      - name: Set up pnpm (the version in package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      - name: Install (frozen lockfile, no install scripts)
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build
+        if: inputs.build != ''
+        env:
+          COMMANDS: ${{ inputs.build }}
+        run: eval "$COMMANDS"
+      - name: Minnex tools (minnex.core at the pinned commit)
+        env:
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REPOSITORY" = "ZarK/minnex.core" ]; then
+            core="$GITHUB_WORKSPACE"
+          else
+            sha="$JOB_WORKFLOW_SHA"
+            printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$' || { echo "::error::Call the minnex.core workflow pinned to a full commit SHA (job.workflow_sha: '$sha')."; exit 1; }
+            core="$RUNNER_TEMP/minnex-core"
+            git init --quiet "$core"
+            git -C "$core" fetch --quiet --depth 1 https://github.com/ZarK/minnex.core.git "$sha"
+            git -C "$core" -c advice.detachedHead=false checkout --quiet "$sha"
+            (cd "$core" && pnpm install --frozen-lockfile --ignore-scripts && pnpm --filter "@tjalve/minnex-desktop..." build)
+          fi
+          test -f "$core/packages/desktop/dist/bin.js"
+          echo "MINNEX_CORE=$core" >> "$GITHUB_ENV"
+          echo "Minnex tools from minnex.core $(git -C "$core" rev-parse HEAD)"
+      - name: Version (the package.json files agree, and match the tag of a release)
+        working-directory: ${{ inputs.app-directory }}
+        env:
+          MINNEX_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: |
+          set -euo pipefail
+          files=$(node --input-type=module -e "import { pathToFileURL } from 'node:url'; const c = (await import(pathToFileURL('minnex-desktop.config.mjs').href)).default; console.log((c.versionFiles ?? ['package.json']).join(','))")
+          if [ "$RELEASE" = true ]; then
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" version --files "$files" --require-tag
+          else
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" version --files "$files"
+          fi
+      - name: Typecheck
+        if: inputs.typecheck != ''
+        env:
+          COMMANDS: ${{ inputs.typecheck }}
+        run: eval "$COMMANDS"
+      - name: Test
+        if: inputs.test != ''
+        env:
+          COMMANDS: ${{ inputs.test }}
+        run: eval "$COMMANDS"
+
+  build:
+    name: Installers (${{ matrix.id }})
+    needs: [plan, gates]
+    runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.build-matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: The release Mac builds only a pushed v<X.Y.Z> tag
+        if: needs.plan.outputs.runner-profile == 'github' && runner.environment != 'github-hosted'
+        env:
+          RELEASE: ${{ needs.plan.outputs.release }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$RELEASE" != true ] || [ "$EVENT" != push ]; then
+            echo "::error::A self-hosted runner got a job that is not a v<X.Y.Z> tag push."
+            exit 1
+          fi
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch folders (never a real data folder)
+        run: |
+          set -euo pipefail
+          s="$RUNNER_TEMP/scratch"
+          mkdir -p "$s"
+          for v in MINNEX_HOME MINNEX_ARCHIVE_HOME MINNEX_APPS_DIR MINNEX_PHOTOS_HOME MINNEX_PACKS_DIR MINNEX_LOCAL_ROOT MINNEX_SERVICES_DIR; do
+            echo "$v=$s/$v" >> "$GITHUB_ENV"
+          done
+      - name: Ubuntu packaging tools (rpmbuild, zstd, xz-utils, bsdtar, and app packages)
+        if: runner.os == 'Linux'
+        env:
+          PACKAGES: ${{ inputs.linux-packages }}
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends rpm zstd xz-utils libarchive-tools $PACKAGES
+      - name: Set up pnpm (the version in package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      - name: Install (frozen lockfile, no install scripts)
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build
+        if: inputs.build != ''
+        env:
+          COMMANDS: ${{ inputs.build }}
+        run: eval "$COMMANDS"
+      - name: Minnex tools (minnex.core at the pinned commit)
+        env:
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REPOSITORY" = "ZarK/minnex.core" ]; then
+            core="$GITHUB_WORKSPACE"
+          else
+            sha="$JOB_WORKFLOW_SHA"
+            printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$' || { echo "::error::Call the minnex.core workflow pinned to a full commit SHA (job.workflow_sha: '$sha')."; exit 1; }
+            core="$RUNNER_TEMP/minnex-core"
+            git init --quiet "$core"
+            git -C "$core" fetch --quiet --depth 1 https://github.com/ZarK/minnex.core.git "$sha"
+            git -C "$core" -c advice.detachedHead=false checkout --quiet "$sha"
+            (cd "$core" && pnpm install --frozen-lockfile --ignore-scripts && pnpm --filter "@tjalve/minnex-licenses..." --filter "@tjalve/minnex-desktop..." build)
+          fi
+          for tool in licenses desktop; do test -f "$core/packages/$tool/dist/bin.js"; done
+          echo "MINNEX_CORE=$core" >> "$GITHUB_ENV"
+          echo "Minnex tools from minnex.core $(git -C "$core" rev-parse HEAD)"
+      - name: Electron (the release zip for target architecture, checked by SHA-256)
+        working-directory: ${{ inputs.app-directory }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: node "$MINNEX_CORE/packages/desktop/dist/bin.js" fetch-electron --arch "$ARCH"
+      - name: Prepare
+        if: inputs.prepare != ''
+        working-directory: ${{ inputs.app-directory }}
+        env:
+          COMMANDS: ${{ inputs.prepare }}
+        run: eval "$COMMANDS"
+      - name: Set up macOS signing keychain
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERT_P12_B64:-}" ]; then
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" mac-keychain setup
+          else
+            echo "APPLE_CERT_P12_B64 not set; building ad-hoc signed macOS installer."
+          fi
+      - name: Pack (CLI shims, electron-builder, app.asar check, PKGBUILD, SHA256SUMS.txt)
+        working-directory: ${{ inputs.app-directory }}
+        env:
+          MINNEX_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          ARCH: ${{ matrix.arch }}
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY_B64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE" = true ]; then
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" pack --arch "$ARCH" --require-tag
+          else
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" pack --arch "$ARCH"
+          fi
+      - name: Clean up macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        run: node "$MINNEX_CORE/packages/desktop/dist/bin.js" mac-keychain cleanup
+      - name: The contents of the build (app.asar with its first-party packages, CLI shims, notices)
+        working-directory: ${{ inputs.app-directory }}
+        env:
+          RELEASE_DIR: ${{ inputs.release-directory }}
+        run: |
+          set -euo pipefail
+          node "$MINNEX_CORE/packages/desktop/dist/bin.js" extract "$RELEASE_DIR" --out "$RUNNER_TEMP/contents"
+      - name: Upload the contents of the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-contents-${{ matrix.id }}
+          path: ${{ runner.temp }}/contents
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
+      - name: Stage the installers and their checksums
+        working-directory: ${{ inputs.app-directory }}
+        env:
+          RELEASE_DIR: ${{ inputs.release-directory }}
+          BASE: ${{ inputs.artifact-base }}
+          ID: ${{ matrix.id }}
+          OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          staged="$RUNNER_TEMP/staged"
+          mkdir -p "$staged"
+          names=$(sed -E 's/^[0-9a-f]{64}  //' "$RELEASE_DIR/SHA256SUMS.txt")
+          [ -n "$names" ] || { echo "::error::SHA256SUMS.txt lists no installers."; exit 1; }
+          while IFS= read -r name; do
+            case "$name" in "$BASE"-*) ;; *) echo "::error::$name is not a $BASE installer."; exit 1 ;; esac
+            cp "$RELEASE_DIR/$name" "$staged/"
+          done <<< "$names"
+          cp "$RELEASE_DIR/SHA256SUMS.txt" "$staged/SHA256SUMS-$ID.txt"
+          if [ -f "$RELEASE_DIR/PKGBUILD" ]; then
+            cp "$RELEASE_DIR/PKGBUILD" "$staged/PKGBUILD-$ID"
+          fi
+          # The update files that the installed app reads (an app with builder.updates): only plain file names.
+          if [ -f "$RELEASE_DIR/UPDATE-FILES.txt" ]; then
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              case "$name" in */* | *\\* | .*) echo "::error::$name is not a plain file name."; exit 1 ;; esac
+              case "$name" in *.yml | *.blockmap) ;; *) echo "::error::$name is not an update file."; exit 1 ;; esac
+              cp "$RELEASE_DIR/$name" "$staged/"
+              if [ "$OS" = windows ] && [[ "$name" == *.yml ]]; then
+                cp "$RELEASE_DIR/$name" "$staged/UPDATE-WIN-$ID-$name"
+              fi
+            done < "$RELEASE_DIR/UPDATE-FILES.txt"
+            cp "$RELEASE_DIR/UPDATE-FILES.txt" "$staged/UPDATE-FILES-$ID.txt"
+          fi
+          cd "$staged"
+          if command -v sha256sum > /dev/null; then sha256sum -c "SHA256SUMS-$ID.txt"; else shasum -a 256 -c "SHA256SUMS-$ID.txt"; fi
+          ls -l
+      - name: Upload the installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.id }}
+          path: ${{ runner.temp }}/staged/*
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Smoke test (${{ matrix.id }}, clean GitHub runner)
+    needs: [plan, build]
+    runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.smoke-matrix) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out (for the minnex.core tools)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pnpm (the version in package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      - name: Minnex tools (minnex.core at the pinned commit)
+        env:
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          core="$RUNNER_TEMP/minnex-core"
+          git init --quiet "$core"
+          if [ "$GITHUB_REPOSITORY" = "ZarK/minnex.core" ]; then
+            sha=$(git rev-parse HEAD)
+            git -C "$core" fetch --quiet "$GITHUB_WORKSPACE" "$sha"
+          else
+            sha="$JOB_WORKFLOW_SHA"
+            printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$' || { echo "::error::Call the minnex.core workflow pinned to a full commit SHA (job.workflow_sha: '$sha')."; exit 1; }
+            git -C "$core" fetch --quiet --depth 1 https://github.com/ZarK/minnex.core.git "$sha"
+          fi
+          git -C "$core" -c advice.detachedHead=false checkout --quiet "$sha"
+          (cd "$core" && pnpm install --frozen-lockfile --ignore-scripts && pnpm --filter "@tjalve/minnex-desktop..." build)
+          test -f "$core/packages/desktop/dist/bin.js"
+          echo "MINNEX_CORE=$core" >> "$GITHUB_ENV"
+          echo "Minnex tools from minnex.core $sha"
+      - name: Download the installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ matrix.id }}
+          path: ${{ runner.temp }}/installers
+      - name: Check the checksums
+        working-directory: ${{ runner.temp }}/installers
+        env:
+          ID: ${{ matrix.id }}
+        run: |
+          set -euo pipefail
+          ls -l
+          if command -v sha256sum > /dev/null; then sha256sum -c "SHA256SUMS-$ID.txt"; else shasum -a 256 -c "SHA256SUMS-$ID.txt"; fi
+      - name: Linux desktop session (Xvfb, D-Bus, zstd)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends xvfb xauth dbus dbus-user-session zstd
+      - name: Install each installer and start the app (scratch folders)
+        env:
+          BASE: ${{ inputs.artifact-base }}
+          TIMEOUT: ${{ inputs.smoke-timeout }}
+          EXPECT: ${{ inputs.smoke-expect }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          installers="$RUNNER_TEMP/installers"
+          work="$RUNNER_TEMP/smoke"
+          mkdir -p "$work"
+          desktop="$MINNEX_CORE/packages/desktop/dist/bin.js"
+
+          verify_container_smoke() {
+            local label=$1 result_dir=$2
+            node -e '
+              const fs = require("node:fs");
+              const path = require("node:path");
+              const dir = process.argv[1];
+              const expectText = process.argv[2];
+              const resultFile = path.join(dir, "result.json");
+              if (!fs.existsSync(resultFile)) throw new Error("Missing result.json in " + dir);
+              const result = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+              if (!result.ok) throw new Error("Container smoke failed: " + (result.reason || "unknown"));
+              if (expectText) {
+                const txt = fs.readFileSync(path.join(dir, "window.txt"), "utf8");
+                if (!txt.includes(expectText)) throw new Error("Missing expected text in window.txt: " + expectText);
+              }
+              console.log("Container smoke OK:", JSON.stringify(result));
+            ' "$result_dir" "$EXPECT"
+            echo "=== $label result:"
+            cat "$result_dir/result.json"
+          }
+
+          smoke() {
+            local label=$1 program=$2
+            shift 2
+            local root="$work/$label/scratch"
+            mkdir -p "$root"
+            for v in MINNEX_HOME MINNEX_ARCHIVE_HOME MINNEX_APPS_DIR MINNEX_PHOTOS_HOME MINNEX_PACKS_DIR MINNEX_LOCAL_ROOT MINNEX_SERVICES_DIR; do export "$v=$root/$v"; done
+            if [ "$RUNNER_OS" = Windows ]; then program=$(cygpath -w "$program"); fi
+            echo "=== $label: $program"
+            local check=(smoke --program "$program" --out "$work/$label/result" --arch "$ARCH" --timeout "$TIMEOUT")
+            if [ -n "$EXPECT" ]; then check+=(--expect "$EXPECT"); fi
+            if [ "$RUNNER_OS" = Linux ]; then
+              dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" node "$desktop" "${check[@]}" -- --disable-gpu "$@"
+            else
+              node "$desktop" "${check[@]}" -- "$@"
+            fi
+            cat "$work/$label/result/result.json"
+            echo "--- the shell's events"
+            cat "$work/$label/result/events.jsonl"
+          }
+
+          case "$RUNNER_OS" in
+            Windows)
+              exe=$(ls "$installers/$BASE"-*-windows-"$ARCH".exe)
+              target="$work/installed"
+              MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$exe" /S "/D=$(cygpath -w "$target")"
+              program=$(find "$target" -maxdepth 1 -name '*.exe' ! -iname 'Uninstall*' | head -1)
+              [ -n "$program" ] || { echo "::error::The installer put no program into $target."; ls -l "$target" || true; exit 1; }
+              case "$(basename "$program")" in
+                *" "*) echo "::error::Windows executable name contains a space: $(basename "$program")"; exit 1 ;;
+              esac
+              ls -l "$target" "$target/resources" "$target/resources/bin" || true
+              smoke "nsis-$ARCH" "$program"
+              ;;
+            macOS)
+              dmg=$(ls "$installers/$BASE"-*-macos-"$ARCH".dmg)
+              mount="$work/dmg"
+              mkdir -p "$mount" "$work/installed"
+              hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+              app=$(find "$mount" -maxdepth 1 -name '*.app' | head -1)
+              ditto "$app" "$work/installed/$(basename "$app")"
+              hdiutil detach "$mount"
+              app="$work/installed/$(basename "$app")"
+              display_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Contents/Info.plist")
+              echo "macOS bundle: $(basename "$app") (CFBundleDisplayName=$display_name)"
+              if [ "$(basename "$app")" != "${display_name}.app" ]; then
+                echo "::error::macOS bundle name $(basename "$app") does not match CFBundleDisplayName (${display_name}.app)"
+                exit 1
+              fi
+              codesign --verify --deep --strict --verbose=2 "$app"
+              codesign_info=$(codesign -dv "$app" 2>&1)
+              printf '%s\n' "$codesign_info" | grep -E '^(Identifier|Signature|Authority|CodeDirectory|Runtime)' || true
+              if printf '%s\n' "$codesign_info" | grep -q '^Authority=Developer ID Application:'; then
+                xcrun stapler validate "$dmg"
+                spctl --assess --type execute -vvv "$app"
+              fi
+              program="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+              if [ "$ARCH" = x64 ] && [ ! -f /Library/Apple/usr/share/rosetta/rosetta ]; then
+                softwareupdate --install-rosetta --agree-to-license || true
+              fi
+              smoke "dmg-$ARCH" "$program"
+              ;;
+            Linux)
+              deb=$(ls "$installers/$BASE"-*-linux-"$ARCH".deb)
+              appimage=$(ls "$installers/$BASE"-*-linux-"$ARCH".AppImage)
+              rpm=$(ls "$installers/$BASE"-*-linux-"$ARCH".rpm)
+              pkg=$(ls "$installers/$BASE"-*-linux-"$ARCH".pkg.tar.zst)
+
+              echo "=== Linux deb ($ARCH)"
+              sudo apt-get install -y -q "$deb"
+              entry=$(dpkg -L "$(dpkg-deb -f "$deb" Package)" | grep '\.desktop$' | head -1)
+              cat "$entry"
+              grep -q -- '--ozone-platform-hint=auto' "$entry" || { echo "::error::.desktop missing --ozone-platform-hint=auto"; exit 1; }
+              grep -qE '^StartupWMClass=minnex-' "$entry" || { echo "::error::.desktop missing StartupWMClass=minnex-<app>"; exit 1; }
+              program=$(sed -n 's/^Exec=\("[^"]*"\|[^ ]*\).*/\1/p' "$entry" | head -1 | tr -d '"')
+              case "$program" in
+                /opt/minnex/*) ;;
+                *) echo "::error::deb Exec path is not under /opt/minnex/: $program"; exit 1 ;;
+              esac
+              smoke "deb-$ARCH" "$program"
+
+              echo "=== Linux AppImage ($ARCH)"
+              cp "$appimage" "$work/app.AppImage"
+              chmod +x "$work/app.AppImage"
+              export APPIMAGE_EXTRACT_AND_RUN=1
+              smoke "appimage-$ARCH" "$work/app.AppImage"
+
+              echo "=== Fedora container dnf install .rpm ($ARCH)"
+              mkdir -p "$work/fedora-rpm/result"
+              chmod 777 "$work/fedora-rpm" "$work/fedora-rpm/result"
+              docker run --rm \
+                -v "$installers:/installers:ro" \
+                -v "$work/fedora-rpm:/work" \
+                -e RPM_FILE="/installers/$(basename "$rpm")" \
+                -e SMOKE_EXPECT="$EXPECT" \
+                -e SMOKE_TIMEOUT="$TIMEOUT" \
+                fedora:latest bash -euo pipefail -c '
+                  dnf install -y -q shadow-utils xorg-x11-server-Xvfb xorg-x11-xauth dbus-daemon dbus-x11 alsa-lib mesa-libgbm "$RPM_FILE"
+                  rpm_list=$(rpm -qlp "$RPM_FILE")
+                  entry=$(printf "%s\n" "$rpm_list" | grep "\.desktop$" | head -1)
+                  cat "$entry"
+                  grep -q -- "--ozone-platform-hint=auto" "$entry"
+                  grep -qE "^StartupWMClass=minnex-" "$entry"
+                  program=$(sed -n "s/^Exec=\(\"[^\"]*\"\|[^ ]*\).*/\1/p" "$entry" | head -1 | tr -d "\"")
+                  case "$program" in /opt/minnex/*) ;; *) echo "Unexpected rpm path: $program"; exit 1 ;; esac
+                  exec_name=$(basename "$program")
+                  test -L "/usr/bin/$exec_name"
+                  useradd -m smoke
+                  mkdir -p /work/scratch /work/result
+                  chown -R smoke:smoke /work
+                  export PROGRAM="$program"
+                  su -s /bin/bash smoke -c '\''
+                    set -euo pipefail
+                    for v in MINNEX_HOME MINNEX_ARCHIVE_HOME MINNEX_APPS_DIR MINNEX_PHOTOS_HOME MINNEX_PACKS_DIR MINNEX_LOCAL_ROOT MINNEX_SERVICES_DIR; do
+                      export "$v=/work/scratch/$v"
+                    done
+                    export MINNEX_DESKTOP_SMOKE=/work/result
+                    if [ -n "${SMOKE_EXPECT:-}" ]; then export MINNEX_DESKTOP_SMOKE_EXPECT="$SMOKE_EXPECT"; fi
+                    timeout "$SMOKE_TIMEOUT" dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" "$PROGRAM" --no-sandbox --disable-gpu
+                  '\''
+                '
+              verify_container_smoke "fedora-rpm-$ARCH" "$work/fedora-rpm/result"
+
+              echo "=== Arch Linux .pkg.tar.zst ($ARCH)"
+              if [ "$ARCH" = x64 ]; then
+                mkdir -p "$work/arch-pacman/result"
+                chmod 777 "$work/arch-pacman" "$work/arch-pacman/result"
+                docker run --rm \
+                  -v "$installers:/installers:ro" \
+                  -v "$work/arch-pacman:/work" \
+                  -e PKG_FILE="/installers/$(basename "$pkg")" \
+                  -e SMOKE_EXPECT="$EXPECT" \
+                  -e SMOKE_TIMEOUT="$TIMEOUT" \
+                  archlinux:latest bash -euo pipefail -c '
+                    pacman -Sy --noconfirm --needed xorg-server-xvfb xorg-xauth dbus alsa-lib mesa
+                    pacman -U --noconfirm "$PKG_FILE"
+                    entry=$(find /usr/share/applications -maxdepth 1 -name "minnex-*.desktop" | head -1)
+                    cat "$entry"
+                    grep -q -- "--ozone-platform-hint=auto" "$entry"
+                    grep -qE "^StartupWMClass=minnex-" "$entry"
+                    program=$(sed -n "s/^Exec=\(\"[^\"]*\"\|[^ ]*\).*/\1/p" "$entry" | head -1 | tr -d "\"")
+                    case "$program" in /opt/minnex/*) ;; *) echo "Unexpected pacman path: $program"; exit 1 ;; esac
+                    exec_name=$(basename "$program")
+                    test -L "/usr/bin/$exec_name"
+                    useradd -m smoke
+                    mkdir -p /work/scratch /work/result
+                    chown -R smoke:smoke /work
+                    export PROGRAM="$program"
+                    su -s /bin/bash smoke -c '\''
+                      set -euo pipefail
+                      for v in MINNEX_HOME MINNEX_ARCHIVE_HOME MINNEX_APPS_DIR MINNEX_PHOTOS_HOME MINNEX_PACKS_DIR MINNEX_LOCAL_ROOT MINNEX_SERVICES_DIR; do
+                        export "$v=/work/scratch/$v"
+                      done
+                      export MINNEX_DESKTOP_SMOKE=/work/result
+                      if [ -n "${SMOKE_EXPECT:-}" ]; then export MINNEX_DESKTOP_SMOKE_EXPECT="$SMOKE_EXPECT"; fi
+                      timeout "$SMOKE_TIMEOUT" dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" "$PROGRAM" --no-sandbox --disable-gpu
+                    '\''
+                  '
+                verify_container_smoke "arch-pacman-$ARCH" "$work/arch-pacman/result"
+              else
+                # Official archlinux:latest container image is x86_64-only; verify .PKGINFO and packaged layout for aarch64.
+                tar --zstd -xOf "$pkg" .PKGINFO | tee "$work/PKGINFO"
+                grep -q '^arch = aarch64$' "$work/PKGINFO"
+                pkg_files=$(tar --zstd -tf "$pkg")
+                printf '%s\n' "$pkg_files" | grep -q '^opt/minnex/'
+                desktop_member=$(printf '%s\n' "$pkg_files" | grep '\.desktop$' | head -1)
+                tar --zstd -xOf "$pkg" "$desktop_member" | tee "$work/pacman-desktop"
+                grep -q -- '--ozone-platform-hint=auto' "$work/pacman-desktop"
+                grep -qE '^StartupWMClass=minnex-' "$work/pacman-desktop"
+              fi
+              ;;
+          esac
+      - name: Upload the smoke results (a picture and the text of the first page)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-${{ matrix.id }}
+          path: ${{ runner.temp }}/smoke/*/result/*
+          if-no-files-found: warn
+          retention-days: 7
+
+  release-set:
+    name: Release set (SHA256SUMS.txt and PKGBUILD over all six targets)
+    needs: [plan, gates, build, smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Check out (for the minnex.core tools)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up pnpm (the version in package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      - name: Minnex tools (minnex.core at the pinned commit)
+        env:
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          core="$RUNNER_TEMP/minnex-core"
+          git init --quiet "$core"
+          if [ "$GITHUB_REPOSITORY" = "ZarK/minnex.core" ]; then
+            sha=$(git rev-parse HEAD)
+            git -C "$core" fetch --quiet "$GITHUB_WORKSPACE" "$sha"
+          else
+            sha="$JOB_WORKFLOW_SHA"
+            printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$' || { echo "::error::Call the minnex.core workflow pinned to a full commit SHA (job.workflow_sha: '$sha')."; exit 1; }
+            git -C "$core" fetch --quiet --depth 1 https://github.com/ZarK/minnex.core.git "$sha"
+          fi
+          git -C "$core" -c advice.detachedHead=false checkout --quiet "$sha"
+          (cd "$core" && pnpm install --frozen-lockfile --ignore-scripts && pnpm --filter "@tjalve/minnex-desktop..." build)
+          echo "MINNEX_CORE=$core" >> "$GITHUB_ENV"
+      - name: Download the installers of every target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: desktop-@(linux|windows|macos)-@(x64|arm64)
+          path: ${{ runner.temp }}/set
+          merge-multiple: true
+      - name: One SHA256SUMS.txt, combined PKGBUILD, and merged update files
+        working-directory: ${{ runner.temp }}/set
+        env:
+          BASE: ${{ inputs.artifact-base }}
+          APP_DIR: ${{ github.workspace }}/${{ inputs.app-directory }}
+        run: |
+          set -euo pipefail
+          node "$MINNEX_CORE/packages/desktop/dist/bin.js" checksums . --base "$BASE" --merge
+          mkdir -p ../release-set
+          while IFS= read -r name; do cp "$name" ../release-set/; done < <(sed -E 's/^[0-9a-f]{64}  //' SHA256SUMS.txt)
+          cp SHA256SUMS.txt ../release-set/
+
+          # Generate one combined x86_64 + aarch64 PKGBUILD from the verified release artifacts.
+          meta=$(node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import { pathToFileURL } from "node:url";
+            const appDir = process.argv[1];
+            const cfg = (await import(pathToFileURL(path.join(appDir, "minnex-desktop.config.mjs")).href)).default;
+            const pkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8"));
+            const homepage = cfg.builder.homepage ?? pkg.homepage ?? "https://minnex.app";
+            const releaseUrl = cfg.builder.updates
+              ? ("url" in cfg.builder.updates
+                  ? cfg.builder.updates.url.replace(/\/+$/, "")
+                  : `https://github.com/${cfg.builder.updates.owner}/${cfg.builder.updates.repo}/releases/download/v${pkg.version}`)
+              : `${homepage.replace(/\/+$/, "")}/releases/download/v${pkg.version}`;
+            console.log(JSON.stringify({
+              app: cfg.builder.app,
+              productName: cfg.builder.productName,
+              version: pkg.version,
+              description: pkg.description ?? cfg.builder.productName,
+              homepage,
+              license: pkg.license ?? "MIT",
+              releaseUrl,
+            }));
+          ' "$APP_DIR")
+          app=$(node -e 'console.log(JSON.parse(process.argv[1]).app)' "$meta")
+          product=$(node -e 'console.log(JSON.parse(process.argv[1]).productName)' "$meta")
+          version=$(node -e 'console.log(JSON.parse(process.argv[1]).version)' "$meta")
+          description=$(node -e 'console.log(JSON.parse(process.argv[1]).description)' "$meta")
+          homepage=$(node -e 'console.log(JSON.parse(process.argv[1]).homepage)' "$meta")
+          license=$(node -e 'console.log(JSON.parse(process.argv[1]).license)' "$meta")
+          release_url=$(node -e 'console.log(JSON.parse(process.argv[1]).releaseUrl)' "$meta")
+          node "$MINNEX_CORE/packages/desktop/dist/bin.js" pkgbuild ../release-set \
+            --app "$app" \
+            --product "$product" \
+            --version "$version" \
+            --base "$BASE" \
+            --homepage "$homepage" \
+            --release-url "$release_url" \
+            --description "$description" \
+            --license "$license"
+
+          # Copy update files and merge Windows x64 + arm64 update YAML manifests into one file.
+          for list in UPDATE-FILES-*.txt; do
+            [ -e "$list" ] || continue
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              case "$name" in */* | *\\* | .*) echo "::error::$name is not a plain file name."; exit 1 ;; esac
+              case "$name" in *.yml | *.blockmap) ;; *) echo "::error::$name is not an update file."; exit 1 ;; esac
+              [ -f "$name" ] || { echo "::error::$list lists $name, which was not uploaded."; exit 1; }
+              cp "$name" ../release-set/
+            done < "$list"
+          done
+          shopt -s nullglob
+          win_ymls=(UPDATE-WIN-windows-*.yml)
+          if [ "${#win_ymls[@]}" -gt 0 ]; then
+            win_target=$(printf '%s\n' "${win_ymls[0]}" | sed -E 's/^UPDATE-WIN-windows-(x64|arm64)-//')
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" merge-updates --out "../release-set/$win_target" --version "$version" "${win_ymls[@]}"
+          fi
+          shopt -u nullglob
+
+          cd ../release-set
+          sha256sum -c SHA256SUMS.txt
+          ls -l
+          for target in windows-x64 windows-arm64 macos-arm64 macos-x64 linux-x64 linux-arm64; do
+            ls | grep -q -- "-$target\." || { echo "::error::No $target installer in the set."; exit 1; }
+          done
+          for ext in AppImage deb rpm pkg.tar.zst; do
+            ls | grep -q -- "-linux-x64\.$ext$" || { echo "::error::No linux-x64 $ext package in the set."; exit 1; }
+            ls | grep -q -- "-linux-arm64\.$ext$" || { echo "::error::No linux-arm64 $ext package in the set."; exit 1; }
+          done
+          test -f PKGBUILD
+      - name: Upload the release set
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-release-set
+          path: ${{ runner.temp }}/release-set/*
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: Build provenance (release tags of a public repository)
+    needs: [plan, release-set]
+    # GitHub makes artifact attestations for private repositories only on Enterprise Cloud; a private app repository
+    # releases without them, and the release notes say so.
+    if: needs.plan.outputs.release == 'true' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    timeout-minutes: 10
+    steps:
+      # No checkout: nothing from the repository runs with these permissions.
+      - name: Download the release set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-release-set
+          path: ${{ runner.temp }}/release-set
+      - name: Check the checksums
+        working-directory: ${{ runner.temp }}/release-set
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Attest the installers
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/release-set/SHA256SUMS.txt

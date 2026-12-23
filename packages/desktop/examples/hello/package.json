@@ -1,0 +1,28 @@
+{
+  "name": "minnex-desktop-hello",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minnex Hello: the smallest app on the Minnex desktop shell, for trying the shell and its installers",
+  "license": "MIT",
+  "author": "Tjalve Aarflot",
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "dist": "minnex-desktop pack",
+    "pack:dir": "minnex-desktop pack --dir"
+  },
+  "dependencies": {
+    "@tjalve/minnex-desktop": "workspace:*",
+    "@tjalve/minnex-node-client": "workspace:*",
+    "@tjalve/minnex-storage": "workspace:*",
+    "@tjalve/minnex-surfaces": "workspace:*",
+    "@tjalve/minnex-user-client": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@tjalve/minnex-licenses": "workspace:*",
+    "electron": "45.6.1",
+    "electron-builder": "26.17.0"
+  }
+}

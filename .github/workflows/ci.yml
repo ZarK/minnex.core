@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# No token permissions by default. Each job asks only for what it reads.
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Only pull request runs are cancelled: every push to main must finish, so each push range is checked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ci:
+    # The reusable CI of every Minnex repository, from this repository's own commit.
+    uses: ./.github/workflows/reusable-ci.yml
+    permissions:
+      contents: read
+    with:
+      license: MIT
+      stack: pnpm
+      node-versions: '["22", "24"]'
+      build: pnpm build
+      typecheck: pnpm typecheck
+      test: pnpm test
+
+  desktop-linux:
+    # The desktop shell on Linux: the AppImage and the deb of the example app, built, installed, started and checked.
+    name: Desktop shell on Linux (AppImage and deb)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Xvfb, D-Bus, and Linux packaging tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends xvfb xauth dbus dbus-user-session rpm zstd xz-utils libarchive-tools
+      - name: Set up pnpm (the version in package.json)
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install (frozen lockfile, no install scripts)
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build
+        run: pnpm build
+      - name: Build, install, start and check the AppImage and the deb
+        run: bash scripts/ci/desktop-linux.sh "$RUNNER_TEMP/desktop"
