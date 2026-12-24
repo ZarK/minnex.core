@@ -277,7 +277,11 @@ export async function pack(options: PackOptions): Promise<PackResult> {
           const fpmArgs = computed[0] as string[];
           const desktopFilePath = computed[1];
           const desktopText = readFileSync(desktopFilePath, "utf8");
-          const rewritten = rewriteLinuxFpmOptions(fpmArgs, desktopText, builder);
+          const pkgMeta = JSON.parse(readFileSync(path.join(projectDir, "package.json"), "utf8")) as { license?: string };
+          const rewritten = rewriteLinuxFpmOptions(fpmArgs, desktopText, {
+            ...builder,
+            license: builder.license ?? pkgMeta.license,
+          });
           fpmArgs.splice(0, fpmArgs.length, ...rewritten.args);
           writeFileSync(desktopFilePath, rewritten.desktopText);
         }
@@ -334,7 +338,7 @@ export async function pack(options: PackOptions): Promise<PackResult> {
         version,
         description: pkgMeta.description ?? builder.productName,
         homepage,
-        license: pkgMeta.license ?? "MIT",
+        license: builder.license ?? pkgMeta.license ?? "MIT",
         artifactBase: base,
         releaseUrlBase,
         linuxExecutableName: builder.linuxExecutableName,

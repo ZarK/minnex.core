@@ -923,6 +923,31 @@ describe("Linux Wayland defaults, /opt/minnex/<app> FPM rewriting, and PKGBUILD"
     expect(pacmanArm64.args[4]).toBe("/tmp/linux-arm64-unpacked/=/opt/minnex/home");
     expect(pacmanArm64.desktopText).toContain(`Exec=/opt/minnex/home/minnex ${WAYLAND_OZONE_FLAG} %U`);
     expect(pacmanArm64.desktopText).toContain("StartupWMClass=minnex-home");
+
+    const debWithLicense = rewriteLinuxFpmOptions(
+      ["--package", "/tmp/Minnex.Photos-1.0.0-linux-amd64.deb", "--license", "unknown", "/tmp/linux-unpacked/=/opt/Minnex Photos"],
+      rawDesktop,
+      { app: "photos", license: "AGPL-3.0-or-later" },
+    );
+    expect(debWithLicense.args).toEqual([
+      "--package",
+      "/tmp/Minnex.Photos-1.0.0-linux-amd64.deb",
+      "--license",
+      "AGPL-3.0-or-later",
+      "/tmp/linux-unpacked/=/opt/minnex/photos",
+    ]);
+
+    const debConfig = builderConfig({
+      app: "photos",
+      productName: "Minnex Photos",
+      linuxCategory: "Graphics",
+      license: "AGPL-3.0-or-later",
+      files: ["main.mjs"],
+    }) as Record<string, any>;
+    expect(debConfig.linux.category).toBe("Graphics");
+    expect(debConfig.deb.packageCategory).toBe("graphics");
+    expect(debConfig.rpm.packageCategory).toBe("Graphics");
+    expect(debConfig.extraMetadata.license).toBe("AGPL-3.0-or-later");
   });
 
   it("emits Linux post-install, post-remove, and AppArmor scripts for /opt/minnex/<app> without FPM macro collisions", () => {

@@ -82,8 +82,12 @@ export interface BuilderOptions {
   artifactBase?: string;
   /** The Linux program name. Defaults to minnex-<app> (or minnex when app === "home"). */
   linuxExecutableName?: string;
-  /** The Linux desktop category. */
+  /** The Linux desktop category (e.g. "Graphics", "Utility"). */
   linuxCategory?: string;
+  /** The Debian package Section / fpm category (e.g. "graphics", "utils"). Defaults from linuxCategory. */
+  linuxPackageCategory?: string;
+  /** SPDX license identifier (e.g. "AGPL-3.0-or-later", "MIT") propagated to Linux package metadata. */
+  license?: string;
   /** Target CPU architecture(s). Defaults to both x64 and arm64. */
   arch?: BuildArch | readonly BuildArch[];
   /** Linux package formats to build. Defaults to AppImage, deb, rpm, and pacman. */
@@ -332,7 +336,7 @@ export function linuxAppArmorProfile(options: Pick<BuilderOptions, "app" | "linu
 export function rewriteLinuxFpmOptions(
   args: string[],
   desktopText: string,
-  options: Pick<BuilderOptions, "app" | "linuxExecutableName">,
+  options: Pick<BuilderOptions, "app" | "linuxExecutableName" | "license">,
 ): { args: string[]; desktopText: string } {
   const paths = installPaths(options);
   const nextArgs = [...args];
@@ -340,6 +344,7 @@ export function rewriteLinuxFpmOptions(
   const pkgPath = pkgIndex >= 0 ? (nextArgs[pkgIndex + 1] ?? "") : "";
   const isRpmOrPacman = pkgPath.endsWith(".rpm") || pkgPath.endsWith(".pkg.tar.zst");
 
+  let sawLicense = false;
   for (let i = 0; i < nextArgs.length; i++) {
     const arg = nextArgs[i]!;
     if (arg === "--architecture" && isRpmOrPacman && i + 1 < nextArgs.length) {
@@ -347,10 +352,22 @@ export function rewriteLinuxFpmOptions(
       if (archValue === "amd64" || archValue === "x64") nextArgs[i + 1] = "x86_64";
       else if (archValue === "arm64") nextArgs[i + 1] = "aarch64";
     }
+    if (arg === "--license" && options.license && i + 1 < nextArgs.length) {
+      nextArgs[i + 1] = options.license;
+      sawLicense = true;
+    } else if (arg.startsWith("--license=") && options.license) {
+      nextArgs[i] = `--license=${options.license}`;
+      sawLicense = true;
+    }
     const mapIndex = arg.indexOf("=/opt/");
     if (mapIndex > 0) {
       nextArgs[i] = `${arg.slice(0, mapIndex)}=${paths.linuxInstallDir}`;
     }
+  }
+  if (options.license && !sawLicense) {
+    const firstMappingIdx = nextArgs.findIndex((a) => !a.startsWith("-") && a.includes("="));
+    const insertAt = firstMappingIdx >= 0 ? firstMappingIdx : nextArgs.length;
+    nextArgs.splice(insertAt, 0, "--license", options.license);
   }
 
   const lines = desktopText.split(/\r?\n/);
@@ -481,6 +498,11 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
     ...(options.linuxScripts?.appArmorProfile ? { appArmorProfile: options.linuxScripts.appArmorProfile } : {}),
   };
 
+  const linuxCategory = options.linuxCategory ?? "Utility";
+  const linuxPackageCategory =
+    options.linuxPackageCategory
+    ?? (linuxCategory.toLowerCase() === "utility" ? "utils" : linuxCategory.toLowerCase());
+
   const productName = paths.macExecutable;
   const config: Record<string, unknown> = {
     appId: `app.minnex.${options.app}`,
@@ -493,6 +515,7 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
     extraResources,
     extraMetadata: {
       ...(options.homepage ? { homepage: options.homepage } : {}),
+      ...(options.license ? { license: options.license } : {}),
       desktopName: `${paths.linuxWmClass}.desktop`,
     },
     // pack runs electron-builder with --publish never: this only makes it write app-update.yml and the update files.
@@ -573,7 +596,7 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
     },
     linux: {
       icon: icons,
-      category: options.linuxCategory ?? "Utility",
+      category: linuxCategory,
       executableName: paths.linuxExecutable,
       executableArgs: [WAYLAND_OZONE_FLAG],
       syncDesktopName: true,
@@ -592,12 +615,14 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
     },
     deb: {
       packageName: paths.linuxExecutable,
+      packageCategory: linuxPackageCategory,
       depends: mergeLinuxDepends("deb", LINUX_DEB_DEPENDS, options.linuxDepends?.deb),
       artifactName: `${base}-\${version}-linux-${linuxArchToken}.deb`,
       ...fpmScripts,
     },
     rpm: {
       packageName: paths.linuxExecutable,
+      packageCategory: linuxCategory,
       depends: mergeLinuxDepends("rpm", LINUX_RPM_DEPENDS, options.linuxDepends?.rpm),
       artifactName: `${base}-\${version}-linux-${linuxArchToken}.rpm`,
       ...fpmScripts,
