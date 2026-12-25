@@ -48,7 +48,7 @@
   "dependencies": {
     "@tjalve/minnex-node-client": "workspace:*",
     "@tjalve/minnex-storage": "workspace:*",
-    "electron-updater": "6.8.10"
+    "electron-updater": "6.8.11"
   },
   "peerDependencies": {
     "electron": ">=44.7.0"
@@ -63,7 +63,7 @@
     "builder-util-runtime": "9.7.0",
     "electron": "45.6.1",
     "typescript": "5.9.2",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   },
   "publishConfig": {
     "access": "public"

@@ -23,6 +23,6 @@
   "devDependencies": {
     "@tjalve/minnex-licenses": "workspace:*",
     "electron": "45.6.1",
-    "electron-builder": "26.17.0"
+    "electron-builder": "26.18.1"
   }
 }
