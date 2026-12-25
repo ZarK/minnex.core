@@ -11,6 +11,7 @@ ignoreScripts: true
 minimumReleaseAge: 20160
 minimumReleaseAgeExclude:
   - '@tjalve/*'
+  - 'hono@4.13.26'
 
 # better-sqlite3 is an optional peer of @tjalve/minnex-sqlite. With ignoreScripts
 # its native build does not run, and its tests are skipped. This entry only
