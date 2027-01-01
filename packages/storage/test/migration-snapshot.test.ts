@@ -11,10 +11,12 @@ import {
   MigrationSchemaError,
   MigrationSnapshot,
   MigrationSnapshotCorruptError,
+  MigrationVerificationError,
   SNAPSHOT_MANIFEST_FORMAT,
   STORAGE_CONTRACT_FORMAT,
   StorageContractError,
   acknowledgeRolledBackMigration,
+  checkpointSqliteDatabase,
   computeFileSha256,
   contractSchemaVersions,
   createMigrationSnapshot,
@@ -28,6 +30,7 @@ import {
   parseMigrationJournal,
   parseSnapshotManifest,
   parseStorageContract,
+  probeCowReflink,
   pruneCommittedMigrationBackups,
   readMigrationJournal,
   readMigrationJournalSync,
@@ -46,6 +49,7 @@ import {
   writeMigrationJournal,
   writeSnapshotManifest,
   writeStorageContract,
+  type MigrationFsOps,
   type MigrationJournal,
   type MigrationSnapshotProgress,
   type SnapshotManifest,
@@ -685,5 +689,345 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     const plainPath = path.join(root, "plain.txt");
     await fs.writeFile(plainPath, "not sqlite");
     expect(await readSqliteFileMeta(plainPath)).toBeNull();
+  });
+
+  async function writeSparseCloneForNonCowHost(src: string, dst: string): Promise<void> {
+    const sampleBytes = 65_536;
+    const srcHandle = await fs.open(src, "r");
+    const dstHandle = await fs.open(dst, "w+");
+    try {
+      const { size: totalSize } = await srcHandle.stat();
+      if (totalSize === 0) return;
+
+      const copyRange = async (offset: number, len: number, skipIfAllZero: boolean) => {
+        if (len <= 0) return;
+        const buf = Buffer.allocUnsafe(len);
+        let total = 0;
+        while (total < len) {
+          const { bytesRead } = await srcHandle.read(buf, total, len - total, offset + total);
+          if (bytesRead === 0) break;
+          total += bytesRead;
+        }
+        if (total === 0) return;
+        const slice = buf.subarray(0, total);
+        if (skipIfAllZero && !slice.some((b) => b !== 0)) return;
+        await dstHandle.write(slice, 0, total, offset);
+      };
+
+      const headLen = Math.min(128 * 1024, totalSize);
+      await copyRange(0, headLen, false);
+
+      const midOffset = Math.max(0, Math.floor((totalSize - sampleBytes) / 2));
+      if (midOffset >= headLen) {
+        await copyRange(midOffset, Math.min(sampleBytes, totalSize - midOffset), true);
+      }
+
+      const lastOffset = Math.max(0, totalSize - sampleBytes);
+      if (lastOffset >= headLen) {
+        await copyRange(lastOffset, Math.min(sampleBytes, totalSize - lastOffset), true);
+      }
+
+      await dstHandle.truncate(totalSize);
+    } finally {
+      await dstHandle.close();
+      await srcHandle.close();
+    }
+  }
+
+  async function createSparseLargeSqliteDb(dbPath: string, totalSizeBytes: number, userVersion: number): Promise<void> {
+    createSampleWalDb(dbPath, userVersion, [
+      [1, "sunset.jpg"],
+      [2, "mountain.jpg"],
+    ]);
+    await checkpointSqliteDatabase(dbPath);
+    const fd = fsSync.openSync(dbPath, "r+");
+    try {
+      fsSync.ftruncateSync(fd, totalSizeBytes);
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  }
+
+  function flipByteAt(filePath: string, offset: number, explicitValue?: number): void {
+    const fd = fsSync.openSync(filePath, "r+");
+    try {
+      const buf = Buffer.alloc(1);
+      expect(fsSync.readSync(fd, buf, 0, 1, offset)).toBe(1);
+      buf[0] = explicitValue !== undefined ? explicitValue : (buf[0]! ^ 0xff) & 0xff;
+      fsSync.writeSync(fd, buf, 0, 1, offset);
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  }
+
+  it("restores a sparse 300 MiB SQLite DB in < 250 ms and fails closed on header, sampled block, and sqlite_schema corruption", async () => {
+    const SPARSE_SIZE_BYTES = 300 * 1024 * 1024; // > 256 MiB default threshold
+    const paths = makePaths("large-300m");
+    const dbPath = path.join(paths.data, "photos.sqlite");
+    await createSparseLargeSqliteDb(dbPath, SPARSE_SIZE_BYTES, 13);
+
+    const contract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "photos",
+      dataSchemaVersion: 14,
+      sqliteDatabases: [{ path: "photos.sqlite", userVersion: 14 }],
+      noteFormatVersion: 0,
+      backupGlobs: ["photos.sqlite"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    const nativeCow = await probeCowReflink(migrationBackupsDir(paths.data));
+    const fsOps: Partial<MigrationFsOps> | undefined = nativeCow.supported
+      ? undefined
+      : {
+          copyFileFicloneForce: (src, dst) => writeSparseCloneForNonCowHost(src, dst),
+        };
+
+    const snap = await createMigrationSnapshot({
+      app: "photos",
+      dataDir: paths.data,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      fsOps,
+    });
+
+    expect(snap.mode).toBe("cow-reflink");
+    expect(snap.manifest.files).toHaveLength(1);
+    expect(snap.manifest.files[0]).toMatchObject({
+      relativePath: "photos.sqlite",
+      sizeBytes: SPARSE_SIZE_BYTES,
+      sha256: null,
+      cowReflink: true,
+    });
+    expect(snap.manifest.files[0]!.sqliteMeta?.userVersion).toBe(13);
+
+    // (a) Restore completes in < 250 ms using fast read-only schema check instead of full quick_check.
+    const r0 = performance.now();
+    const restored = await restoreMigrationSnapshot({
+      dataDir: paths.data,
+      snapshotDir: snap.snapshotDir,
+      fsOps,
+    });
+    const restoreMs = performance.now() - r0;
+
+    expect(restored.mode).toBe("cow-reflink");
+    expect(restored.restoredFiles).toEqual(["photos.sqlite"]);
+    expect(restoreMs).toBeLessThan(250);
+    expect(readDbState(dbPath).userVersion).toBe(13);
+
+    const snapDb = path.join(snap.snapshotDir, "photos.sqlite");
+    const midSampleOffset = Math.floor((SPARSE_SIZE_BYTES - 65_536) / 2) + 128;
+
+    // (b1) Corrupting the 100-byte SQLite header fails closed:
+    //      - in snapshot before restore -> MigrationSnapshotCorruptError
+    //      - post-copy before rename    -> MigrationVerificationError
+    flipByteAt(snapDb, 0);
+    try {
+      await expect(
+        restoreMigrationSnapshot({
+          dataDir: paths.data,
+          snapshotDir: snap.snapshotDir,
+          fsOps,
+        }),
+      ).rejects.toBeInstanceOf(MigrationSnapshotCorruptError);
+    } finally {
+      flipByteAt(snapDb, 0);
+    }
+
+    await expect(
+      restoreMigrationSnapshot({
+        dataDir: paths.data,
+        snapshotDir: snap.snapshotDir,
+        fsOps,
+        onFailpoint: (fp) => {
+          if (fp === "FP_DURING_ROLLBACK_COPY") {
+            flipByteAt(`${dbPath}.restoring`, 0);
+          }
+        },
+      }),
+    ).rejects.toBeInstanceOf(MigrationVerificationError);
+
+    // (b2) Corrupting a sampled block (middle 64 KiB at ~150 MiB) fails closed:
+    //      - in snapshot before restore -> MigrationSnapshotCorruptError
+    //      - post-copy before rename    -> MigrationVerificationError
+    flipByteAt(snapDb, midSampleOffset);
+    try {
+      await expect(
+        restoreMigrationSnapshot({
+          dataDir: paths.data,
+          snapshotDir: snap.snapshotDir,
+          fsOps,
+        }),
+      ).rejects.toBeInstanceOf(MigrationSnapshotCorruptError);
+    } finally {
+      flipByteAt(snapDb, midSampleOffset);
+    }
+
+    await expect(
+      restoreMigrationSnapshot({
+        dataDir: paths.data,
+        snapshotDir: snap.snapshotDir,
+        fsOps,
+        onFailpoint: (fp) => {
+          if (fp === "FP_DURING_ROLLBACK_COPY") {
+            flipByteAt(`${dbPath}.restoring`, midSampleOffset);
+          }
+        },
+      }),
+    ).rejects.toBeInstanceOf(MigrationVerificationError);
+
+    // (b3) Corrupting sqlite_schema root page (page 1, offset 100 = B-tree page flag byte) fails closed:
+    //      even when manifest sqliteMeta matches the corrupted page 1, SELECT count(*) FROM sqlite_schema
+    //      catches the corruption and throws MigrationVerificationError.
+    const schemaPaths = makePaths("large-300m-corrupt-schema");
+    const schemaDbPath = path.join(schemaPaths.data, "photos.sqlite");
+    await createSparseLargeSqliteDb(schemaDbPath, SPARSE_SIZE_BYTES, 13);
+    const schemaSnap = await createMigrationSnapshot({
+      app: "photos",
+      dataDir: schemaPaths.data,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      fsOps,
+    });
+    const schemaSnapDb = path.join(schemaSnap.snapshotDir, "photos.sqlite");
+    flipByteAt(schemaSnapDb, 100, 0xff);
+    const updatedMeta = await readSqliteFileMeta(schemaSnapDb, SPARSE_SIZE_BYTES);
+    expect(updatedMeta).not.toBeNull();
+    await writeSnapshotManifest(snapshotManifestPath(schemaSnap.snapshotDir), {
+      ...schemaSnap.manifest,
+      files: [{ ...schemaSnap.manifest.files[0]!, sqliteMeta: updatedMeta }],
+    });
+
+    await expect(
+      restoreMigrationSnapshot({
+        dataDir: schemaPaths.data,
+        snapshotDir: schemaSnap.snapshotDir,
+        fsOps,
+      }),
+    ).rejects.toBeInstanceOf(MigrationVerificationError);
+  });
+
+  it("runs full PRAGMA quick_check at or below threshold or without sqliteMeta and skips it above threshold", async () => {
+    const paths = makePaths("threshold-quick-check");
+    const dbPath = path.join(paths.data, "catalog.sqlite");
+    await fs.mkdir(paths.data, { recursive: true });
+
+    // Seed ~612 KiB (~153 pages of 4 KiB) with 1,500-byte rows so every leaf page has zero overflow
+    // and interior pages [20..50] lie strictly outside the first, middle, and last 64 KiB sampled windows.
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL; PRAGMA user_version = 7;");
+      db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);");
+      const payload = "x".repeat(1500);
+      db.exec("BEGIN IMMEDIATE;");
+      const insert = db.prepare("INSERT INTO blobs (id, payload) VALUES (?, ?)");
+      for (let i = 1; i <= 300; i++) insert.run(i, payload);
+      db.exec("COMMIT;");
+    } finally {
+      db.close();
+    }
+
+    await checkpointSqliteDatabase(dbPath);
+    const dbSize = (await fs.stat(dbPath)).size;
+    expect(dbSize).toBeGreaterThan(400_000);
+
+    const contract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "photos",
+      dataSchemaVersion: 8,
+      sqliteDatabases: [{ path: "catalog.sqlite", userVersion: 8 }],
+      noteFormatVersion: 0,
+      backupGlobs: ["catalog.sqlite"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    const loweredThreshold = 256 * 1024;
+    const snap = await createMigrationSnapshot({
+      app: "photos",
+      dataDir: paths.data,
+      contract,
+      fromVersion: "1.0.0",
+      toVersion: "1.1.0",
+      cowFullHashThresholdBytes: loweredThreshold,
+    });
+
+    const snapDb = path.join(snap.snapshotDir, "catalog.sqlite");
+    const raw = await fs.readFile(snapDb);
+    const midOffset = Math.floor((dbSize - 65_536) / 2);
+    let targetPageOffset = -1;
+    for (let off = 20 * 4096; off + 4096 <= midOffset; off += 4096) {
+      if (raw[off] === 0x0d) {
+        targetPageOffset = off;
+        break;
+      }
+    }
+    expect(targetPageOffset).toBeGreaterThan(65_536);
+
+    // Corrupt the unsampled user-table B-tree page header (0x0D -> 0xFF).
+    // Header & sampled 64 KiB blocks remain identical, while PRAGMA quick_check detects the page corruption.
+    raw[targetPageOffset] = 0xff;
+    await fs.writeFile(snapDb, raw);
+
+    const postCorruptMeta = await readSqliteFileMeta(snapDb, dbSize);
+    expect(postCorruptMeta).toEqual(snap.manifest.files[0]!.sqliteMeta);
+
+    const updatedEntry =
+      snap.manifest.files[0]!.sha256 != null
+        ? { ...snap.manifest.files[0]!, sha256: await computeFileSha256(snapDb) }
+        : { ...snap.manifest.files[0]! };
+    await writeSnapshotManifest(snapshotManifestPath(snap.snapshotDir), {
+      ...snap.manifest,
+      files: [updatedEntry],
+    });
+
+    // (c) Database <= cowFullHashThresholdBytes STILL runs full PRAGMA quick_check and fails closed!
+    const quickCheckErr = await restoreMigrationSnapshot({
+      dataDir: paths.data,
+      snapshotDir: snap.snapshotDir,
+      cowFullHashThresholdBytes: dbSize, // sizeBytes <= threshold
+    }).catch((e: unknown) => e);
+    expect(quickCheckErr).toBeInstanceOf(MigrationVerificationError);
+    expect((quickCheckErr as MigrationVerificationError).message).toContain("quick_check");
+
+    // (a) Database > cowFullHashThresholdBytes with verified sqliteMeta uses fast schema check without scanning every page!
+    const fastStart = performance.now();
+    const fastRestored = await restoreMigrationSnapshot({
+      dataDir: paths.data,
+      snapshotDir: snap.snapshotDir,
+      cowFullHashThresholdBytes: loweredThreshold, // sizeBytes > threshold
+    });
+    const fastMs = performance.now() - fastStart;
+    expect(fastRestored.restoredFiles).toEqual(["catalog.sqlite"]);
+    expect(fastMs).toBeLessThan(250);
+
+    // Custom caller verifySqliteDatabase hook still overrides default verification even above threshold.
+    let customVerifyCalls = 0;
+    await restoreMigrationSnapshot({
+      dataDir: paths.data,
+      snapshotDir: snap.snapshotDir,
+      cowFullHashThresholdBytes: loweredThreshold,
+      verifySqliteDatabase: async () => {
+        customVerifyCalls += 1;
+      },
+    });
+    expect(customVerifyCalls).toBe(1);
+
+    // (c) Even above cowFullHashThresholdBytes, omitting sqliteMeta falls back to full PRAGMA quick_check!
+    const entryWithoutMeta = { ...updatedEntry };
+    delete entryWithoutMeta.sqliteMeta;
+    await writeSnapshotManifest(snapshotManifestPath(snap.snapshotDir), {
+      ...snap.manifest,
+      files: [entryWithoutMeta],
+    });
+
+    const noMetaErr = await restoreMigrationSnapshot({
+      dataDir: paths.data,
+      snapshotDir: snap.snapshotDir,
+      cowFullHashThresholdBytes: loweredThreshold,
+    }).catch((e: unknown) => e);
+    expect(noMetaErr).toBeInstanceOf(MigrationVerificationError);
+    expect((noMetaErr as MigrationVerificationError).message).toContain("quick_check");
   });
 });
