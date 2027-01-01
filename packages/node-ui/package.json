@@ -41,7 +41,7 @@
     "@tjalve/minnex-node-client": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "24.13.3",
+    "@types/node": "26.6.12",
     "typescript": "5.9.2",
     "vitest": "4.1.12"
   },
