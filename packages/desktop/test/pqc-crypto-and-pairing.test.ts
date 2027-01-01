@@ -296,7 +296,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
     return { rootPair, releasePair, rootAnchor, cert, revocations, unsignedFeed, feed };
   }
 
-  it.runIf(HAS_NATIVE_PQC)("verifies a complete Cold Root -> Release Cert -> Feed + Revocations chain and fails closed against unprovisioned default slot", () => {
+  it.runIf(HAS_NATIVE_PQC)("verifies a complete Cold Root -> Release Cert -> Feed + Revocations chain and fails closed against unprovisioned slots", () => {
     const chain = buildSignedChain();
     try {
       const ok = verifyFeed(chain.feed, {
@@ -308,16 +308,85 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       });
       expect(ok.ok).toBe(true);
 
-      // Default compiled Cold Root table has unprovisioned Phase 0 placeholder -> MUST fail closed.
+      // Compiled Cold Root table carries the provisioned Phase 0 trust anchor; ephemeral test chains
+      // signed by a different root key MUST fail verification against it.
       expect(COMPILED_COLD_ROOT_KEYS[0]?.keyId).toBe("root-2027-v1");
-      expect(COMPILED_COLD_ROOT_KEYS[0]?.provisioned).toBe(false);
-      const unprovisioned = verifyFeed(chain.feed, { expectedApp: "photos" });
+      expect(COMPILED_COLD_ROOT_KEYS[0]?.provisioned).toBe(true);
+      const wrongRoot = verifyFeed(chain.feed, { expectedApp: "photos" });
+      expect(wrongRoot.ok).toBe(false);
+      if (!wrongRoot.ok) expect(wrongRoot.code).toBe("cert_ed25519_verification_failed");
+
+      // Explicit unprovisioned anchor slot MUST fail closed with unprovisioned_root_key.
+      const unprovisionedAnchor: ColdRootTrustAnchor = {
+        keyId: "root-2027-v1",
+        ed25519SpkiBase64: "",
+        mldsa65SpkiBase64: "",
+        notBefore: "2027-01-01T00:00:00.000Z",
+        notAfter: "2036-12-29T00:00:00.000Z",
+        provisioned: false,
+      };
+      const unprovisioned = verifyFeed(chain.feed, {
+        expectedApp: "photos",
+        trustAnchors: [unprovisionedAnchor],
+      });
       expect(unprovisioned.ok).toBe(false);
       if (!unprovisioned.ok) expect(unprovisioned.code).toBe("unprovisioned_root_key");
     } finally {
       zeroHybridPrivateKeys(chain.rootPair);
       zeroHybridPrivateKeys(chain.releasePair);
     }
+  });
+
+  it("compiles provisioned Phase 0 Cold Root trust anchor root-2027-v1 with exact Ed25519 and ML-DSA-65 SPKI lengths", () => {
+    const root = COMPILED_COLD_ROOT_KEYS[0];
+    expect(root).toBeDefined();
+    expect(root?.keyId).toBe("root-2027-v1");
+    expect(root?.provisioned).toBe(true);
+    expect(root?.notBefore).toBe("2027-01-01T00:00:00.000Z");
+    expect(root?.notAfter).toBe("2036-12-29T00:00:00.000Z");
+    expect(Buffer.from(root!.ed25519SpkiBase64, "base64").length).toBe(ED25519_SPKI_DER_BYTES);
+    expect(Buffer.from(root!.mldsa65SpkiBase64, "base64").length).toBe(MLDSA65_SPKI_DER_BYTES);
+  });
+
+  it.runIf(HAS_NATIVE_PQC)("verifies the real Phase 0 Cold-Root-signed revocations.json (sequence 1) against compiled COMPILED_COLD_ROOT_KEYS", () => {
+    const signedRevocations = {
+      format: "minnex.key-revocation/1",
+      issuerRootKeyId: "root-2027-v1",
+      sequence: 1,
+      publishedAt: "2027-01-01T00:00:00.000Z",
+      revokedKeys: [],
+      signatures: {
+        ed25519: "Xje45eaEzqaEedU8mYv4VGoY2Om2Pj652fm/V9i8HQPUsxICas2NI1VBypANPeDjecMpFn6KwPDOq5vDuCroBw==",
+        mldsa65:
+          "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",
+      },
+    };
+
+    const res = verifyRevocationList(signedRevocations, { minSequence: 1 });
+    expect(res.ok, res.ok ? "" : res.reason).toBe(true);
+    if (res.ok) {
+      expect(res.value.issuerRootKeyId).toBe("root-2027-v1");
+      expect(res.value.sequence).toBe(1);
+      expect(res.value.revokedKeys).toEqual([]);
+    }
+
+    // Tampering any field or either signature must fail dual Ed25519 + ML-DSA-65 verification against COMPILED_COLD_ROOT_KEYS.
+    const tampered = verifyRevocationList({ ...signedRevocations, sequence: 2 });
+    expect(tampered.ok).toBe(false);
+    if (!tampered.ok) expect(tampered.code).toBe("revocation_ed25519_verification_failed");
+
+    const badMldsa = Buffer.from(signedRevocations.signatures.mldsa65, "base64");
+    badMldsa[0] = badMldsa[0]! ^ 0x01;
+    const tamperedPq = verifyRevocationList({
+      ...signedRevocations,
+      signatures: { ...signedRevocations.signatures, mldsa65: badMldsa.toString("base64") },
+    });
+    expect(tamperedPq.ok).toBe(false);
+    if (!tamperedPq.ok) expect(tamperedPq.code).toBe("revocation_mldsa65_verification_failed");
+
+    const rollback = verifyRevocationList(signedRevocations, { minSequence: 2 });
+    expect(rollback.ok).toBe(false);
+    if (!rollback.ok) expect(rollback.code).toBe("revocation_sequence_rollback");
   });
 
   it.runIf(HAS_NATIVE_PQC)("rejects tampered payload, missing/bad signatures, wrong domain tag, expired cert, revoked keys, and sequence rollbacks", () => {
