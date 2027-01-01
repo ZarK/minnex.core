@@ -241,6 +241,8 @@ export interface RestoreMigrationSnapshotOptions {
   verifySqliteDatabase?: SqliteVerifyFn;
   onFailpoint?: FailpointHook;
   forceStreamingFallback?: boolean;
+  /** Threshold above which restored SQLite databases with verified `sqliteMeta` use fast read-only schema verification instead of full `PRAGMA quick_check` (default 256 MiB). */
+  cowFullHashThresholdBytes?: number;
   streamingChunkBytes?: number;
   /** Pre-probed CoW capability from the caller, avoiding a redundant write probe during tight-disk rollback. */
   cowProbe?: CowProbeResult;
@@ -304,6 +306,8 @@ export interface RecoverPendingMigrationOptions {
   verifySqliteDatabase?: SqliteVerifyFn;
   onFailpoint?: FailpointHook;
   forceStreamingFallback?: boolean;
+  /** Threshold above which restored SQLite databases with verified `sqliteMeta` use fast read-only schema verification instead of full `PRAGMA quick_check` (default 256 MiB). */
+  cowFullHashThresholdBytes?: number;
   streamingChunkBytes?: number;
   autoFallbackBootFailureThreshold?: number;
   skipAppLock?: boolean;
@@ -685,8 +689,9 @@ async function defaultCheckpointDatabase(
  */
 async function defaultVerifySqliteDatabase(dbPath: string): Promise<void> {
   const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  let db: InstanceType<typeof DatabaseSync> | undefined;
   try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
     const rows = db.prepare("PRAGMA quick_check").all() as Array<Record<string, unknown>>;
     const results = rows.map((row) => String(Object.values(row)[0] ?? ""));
     if (results.length !== 1 || results[0] !== "ok") {
@@ -695,8 +700,76 @@ async function defaultVerifySqliteDatabase(dbPath: string): Promise<void> {
         dbPath,
       );
     }
+  } catch (error) {
+    if (error instanceof MigrationVerificationError || isSqliteLockError(error)) {
+      throw error;
+    }
+    const err = error as Error & { errcode?: number };
+    if (err?.errcode === 10 /* SQLITE_IOERR */ || err?.errcode === 13 /* SQLITE_FULL */) {
+      throw error;
+    }
+    throw new MigrationVerificationError(
+      `SQLite PRAGMA quick_check failed for ${path.basename(dbPath)}: ${error instanceof Error ? error.message : String(error)}`,
+      dbPath,
+    );
   } finally {
-    db.close();
+    db?.close();
+  }
+}
+
+/**
+ * Fast (< 10 ms) read-only SQLite verifier for large (> cowFullHashThresholdBytes) restored databases
+ * whose header and sampled blocks were already verified against `sqliteMeta`: parses `sqlite_schema`
+ * and asserts `PRAGMA user_version` matches `expectedUserVersion`.
+ */
+async function defaultVerifySqliteFastSchema(dbPath: string, expectedUserVersion: number): Promise<void> {
+  const { DatabaseSync } = await import("node:sqlite");
+  let db: InstanceType<typeof DatabaseSync> | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const schemaRow = db.prepare("SELECT count(*) AS count FROM sqlite_schema").get() as
+      | Record<string, unknown>
+      | undefined;
+    const schemaCount = schemaRow === undefined ? Number.NaN : Number(Object.values(schemaRow)[0]);
+    if (!Number.isSafeInteger(schemaCount) || schemaCount < 0) {
+      throw new MigrationVerificationError(
+        `SQLite fast schema check failed for ${path.basename(dbPath)}: unexpected sqlite_schema count`,
+        dbPath,
+      );
+    }
+
+    const versionRow = db.prepare("PRAGMA user_version").get() as Record<string, unknown> | undefined;
+    const actualUserVersion = versionRow === undefined ? Number.NaN : Number(Object.values(versionRow)[0]);
+    if (!Number.isSafeInteger(actualUserVersion)) {
+      throw new MigrationVerificationError(
+        `SQLite fast schema check failed for ${path.basename(dbPath)}: unexpected PRAGMA user_version`,
+        dbPath,
+      );
+    }
+
+    const userVersionMatches =
+      actualUserVersion === expectedUserVersion ||
+      (actualUserVersion < 0 && actualUserVersion >>> 0 === expectedUserVersion);
+    if (!userVersionMatches) {
+      throw new MigrationVerificationError(
+        `SQLite fast schema check failed for ${path.basename(dbPath)}: PRAGMA user_version returned ${actualUserVersion}, expected ${expectedUserVersion}`,
+        dbPath,
+      );
+    }
+  } catch (error) {
+    if (error instanceof MigrationVerificationError || isSqliteLockError(error)) {
+      throw error;
+    }
+    const err = error as Error & { errcode?: number };
+    if (err?.errcode === 10 /* SQLITE_IOERR */ || err?.errcode === 13 /* SQLITE_FULL */) {
+      throw error;
+    }
+    throw new MigrationVerificationError(
+      `SQLite fast schema check failed for ${path.basename(dbPath)}: ${error instanceof Error ? error.message : String(error)}`,
+      dbPath,
+    );
+  } finally {
+    db?.close();
   }
 }
 
@@ -1295,6 +1368,17 @@ export async function createMigrationSnapshot(
   };
 }
 
+function sqliteMetaMatches(actual: SnapshotSqliteMeta, expected: SnapshotSqliteMeta): boolean {
+  return (
+    actual.headerSha256 === expected.headerSha256 &&
+    actual.sampledBlocksSha256 === expected.sampledBlocksSha256 &&
+    actual.userVersion === expected.userVersion &&
+    actual.pageSize === expected.pageSize &&
+    actual.pageCount === expected.pageCount &&
+    actual.changeCounter === expected.changeCounter
+  );
+}
+
 async function verifyRestoredFile(
   restoringPath: string,
   entry: SnapshotManifestFile,
@@ -1319,15 +1403,7 @@ async function verifyRestoredFile(
   }
   if (entry.sqliteMeta != null) {
     const actualMeta = await readSqliteFileMeta(restoringPath, stat.size, { fsOps: ops });
-    if (
-      actualMeta === null ||
-      actualMeta.headerSha256 !== entry.sqliteMeta.headerSha256 ||
-      actualMeta.sampledBlocksSha256 !== entry.sqliteMeta.sampledBlocksSha256 ||
-      actualMeta.userVersion !== entry.sqliteMeta.userVersion ||
-      actualMeta.pageSize !== entry.sqliteMeta.pageSize ||
-      actualMeta.pageCount !== entry.sqliteMeta.pageCount ||
-      actualMeta.changeCounter !== entry.sqliteMeta.changeCounter
-    ) {
+    if (actualMeta === null || !sqliteMetaMatches(actualMeta, entry.sqliteMeta)) {
       throw new MigrationSnapshotCorruptError(
         `Restored SQLite header/sampled-block mismatch for ${entry.relativePath}`,
         entry.relativePath,
@@ -1372,10 +1448,11 @@ export async function restoreMigrationSnapshot(
     }
   }
   const restoreMode: SnapshotMode = cowProbe.supported ? "cow-reflink" : "streaming-copy";
-  const verifySqlite = options.verifySqliteDatabase ?? defaultVerifySqliteDatabase;
+  const cowFullHashThresholdBytes = options.cowFullHashThresholdBytes ?? DEFAULT_COW_FULL_HASH_THRESHOLD_BYTES;
+  const customVerifySqlite = options.verifySqliteDatabase;
 
   const restoredFiles: string[] = [];
-  const sqliteToVerify: string[] = [];
+  const sqliteToVerify: Array<{ dbPath: string; entry: SnapshotManifestFile }> = [];
 
   // Reclaim stale SQLite sidecars (-wal/-shm/-journal) from the aborted migration BEFORE restoring any file.
   // On a disk-full volume (for example after SQLITE_FULL during migration), removing the failed WAL frees
@@ -1448,8 +1525,8 @@ export async function restoreMigrationSnapshot(
 
       if (entry.kind === "sqlite") {
         await removeSqliteSidecars(dstPath, ops);
-        if (entry.sizeBytes >= SQLITE_HEADER_BYTES && entry.sqliteMeta !== null) {
-          sqliteToVerify.push(dstPath);
+        if (entry.sizeBytes >= SQLITE_HEADER_BYTES) {
+          sqliteToVerify.push({ dbPath: dstPath, entry });
         }
       }
 
@@ -1465,10 +1542,39 @@ export async function restoreMigrationSnapshot(
 
   await sweepRestoringFiles(options.dataDir, ops);
 
-  for (const dbPath of sqliteToVerify) {
-    const meta = await readSqliteFileMeta(dbPath, undefined, { fsOps: ops });
-    if (meta !== null) {
-      await verifySqlite(dbPath);
+  for (const { dbPath, entry } of sqliteToVerify) {
+    let actualSize = -1;
+    try {
+      actualSize = (await ops.stat(dbPath)).size;
+    } catch {
+      actualSize = -1;
+    }
+    const meta =
+      actualSize >= SQLITE_HEADER_BYTES
+        ? await readSqliteFileMeta(dbPath, actualSize, { fsOps: ops })
+        : null;
+    if (meta === null) {
+      if (entry.sqliteMeta != null) {
+        throw new MigrationVerificationError(
+          `Restored SQLite header missing or corrupted for ${entry.relativePath}`,
+          dbPath,
+        );
+      }
+      continue;
+    }
+
+    if (customVerifySqlite !== undefined) {
+      await customVerifySqlite(dbPath);
+    } else if (entry.sizeBytes > cowFullHashThresholdBytes && entry.sqliteMeta != null) {
+      if (actualSize !== entry.sizeBytes || !sqliteMetaMatches(meta, entry.sqliteMeta)) {
+        throw new MigrationVerificationError(
+          `Restored SQLite header/sampled-block mismatch for ${entry.relativePath}`,
+          dbPath,
+        );
+      }
+      await defaultVerifySqliteFastSchema(dbPath, entry.sqliteMeta.userVersion);
+    } else {
+      await defaultVerifySqliteDatabase(dbPath);
     }
   }
 
@@ -1530,6 +1636,7 @@ export async function runGuardedMigration(options: RunGuardedMigrationOptions): 
         verifySqliteDatabase: options.verifySqliteDatabase,
         onFailpoint: options.onFailpoint,
         forceStreamingFallback: options.forceStreamingFallback,
+        cowFullHashThresholdBytes: options.cowFullHashThresholdBytes,
         streamingChunkBytes: options.streamingChunkBytes,
         autoFallbackBootFailureThreshold: autoFallbackThreshold,
         skipAppLock: true,
@@ -1725,6 +1832,7 @@ export async function runGuardedMigration(options: RunGuardedMigrationOptions): 
         verifySqliteDatabase: options.verifySqliteDatabase,
         onFailpoint: options.onFailpoint,
         forceStreamingFallback: options.forceStreamingFallback,
+        cowFullHashThresholdBytes: options.cowFullHashThresholdBytes,
         streamingChunkBytes: options.streamingChunkBytes,
         cowProbe,
         fsOps: ops,
@@ -1887,6 +1995,7 @@ export async function recoverPendingMigrationOnBoot(
       verifySqliteDatabase: options.verifySqliteDatabase,
       onFailpoint: options.onFailpoint,
       forceStreamingFallback: options.forceStreamingFallback,
+      cowFullHashThresholdBytes: options.cowFullHashThresholdBytes,
       streamingChunkBytes: options.streamingChunkBytes,
       fsOps: ops,
     });
