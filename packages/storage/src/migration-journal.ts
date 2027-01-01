@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { assertSafeRelativePath } from "./storage-contract.js";
+import { assertSafeRelativePath, parseStorageContract, type StorageContract } from "./storage-contract.js";
 import { fsyncDirectory, writeJsonAtomic, type DurableFsOps } from "./write.js";
 
 export const MIGRATION_JOURNAL_FORMAT = "minnex.migration-journal/1" as const;
@@ -87,6 +87,8 @@ export interface SnapshotManifest {
   mode: SnapshotMode;
   totalBytes: number;
   files: SnapshotManifestFile[];
+  /** Storage contract active when the snapshot was taken, used for whole-state rollback inventory cleanup. */
+  contract?: StorageContract;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -120,6 +122,7 @@ const MANIFEST_ALLOWED_KEYS = new Set([
   "mode",
   "totalBytes",
   "files",
+  "contract",
 ]);
 
 const MANIFEST_FILE_ALLOWED_KEYS = new Set([
@@ -363,6 +366,15 @@ export function parseSnapshotManifest(value: unknown, file: string = SNAPSHOT_MA
     files.push(fileEntry);
   }
 
+  let contract: StorageContract | undefined;
+  if (value.contract !== undefined) {
+    try {
+      contract = parseStorageContract(value.contract, `${file}.contract`);
+    } catch (error) {
+      throw invalid(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   return {
     format: SNAPSHOT_MANIFEST_FORMAT,
     app,
@@ -372,6 +384,7 @@ export function parseSnapshotManifest(value: unknown, file: string = SNAPSHOT_MA
     mode: value.mode as SnapshotMode,
     totalBytes: value.totalBytes,
     files,
+    ...(contract !== undefined ? { contract } : {}),
   };
 }
 
