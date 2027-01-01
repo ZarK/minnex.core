@@ -8,11 +8,20 @@
  * - minnex.updates/2 (Client update state file, migrating minnex.updates/1 cleanly)
  */
 
+import {
+  STORAGE_CONTRACT_FORMAT,
+  parseStorageContract,
+  type StorageContract,
+  type StorageContractSqliteDatabase,
+} from "@tjalve/minnex-storage";
+
+export { STORAGE_CONTRACT_FORMAT, parseStorageContract };
+export type { StorageContract, StorageContractSqliteDatabase };
+
 export const SIGNING_CERT_FORMAT = "minnex.signing-cert/1";
 export const KEY_REVOCATION_FORMAT = "minnex.key-revocation/1";
 export const RELEASE_MANIFEST_FORMAT = "minnex.release-manifest/1";
 export const UPDATE_FEED_FORMAT = "minnex.update-feed/1";
-export const STORAGE_CONTRACT_FORMAT = "minnex.storage-contract/1";
 export const ENCRYPTED_KEY_BUNDLE_FORMAT = "minnex.encrypted-key-bundle/1";
 export const PENDING_MIGRATION_UPDATE_FORMAT = "minnex.pending-migration-update/1";
 export const UPDATE_SETTINGS_SCHEMA_V1 = "minnex.updates/1";
@@ -146,16 +155,6 @@ export interface UpdateFeedDocumentUnsigned {
 
 export interface UpdateFeedDocument extends UpdateFeedDocumentUnsigned {
   signatures: HybridSignatures;
-}
-
-export interface StorageContract {
-  format: typeof STORAGE_CONTRACT_FORMAT;
-  app: string;
-  dataSchemaVersion: number;
-  sqliteDatabases: Array<{ path: string; userVersion: number }>;
-  noteFormatVersion: number;
-  backupGlobs: string[];
-  excludeGlobs: string[];
 }
 
 export interface RolledBackVersionRecord {
@@ -713,57 +712,6 @@ export function parseUpdateFeedDocument(value: unknown, label = "updateFeed"): U
     releases,
     signingCert,
     signatures,
-  };
-}
-
-/** Validates a minnex.storage-contract/1 document (storage-contract.json). */
-export function parseStorageContract(value: unknown, label = "storageContract"): StorageContract {
-  const obj = asPlainObject(value, label);
-  assertAllowedKeys(
-    obj,
-    ["format", "app", "dataSchemaVersion", "sqliteDatabases", "noteFormatVersion", "backupGlobs", "excludeGlobs"],
-    label,
-  );
-  if (obj.format !== STORAGE_CONTRACT_FORMAT) {
-    throw new Error(`${label}.format must be "${STORAGE_CONTRACT_FORMAT}".`);
-  }
-  if (typeof obj.app !== "string" || !APP_ID_RE.test(obj.app)) {
-    throw new Error(`${label}.app must be lowercase letters and digits.`);
-  }
-  if (typeof obj.dataSchemaVersion !== "number" || !Number.isInteger(obj.dataSchemaVersion) || obj.dataSchemaVersion < 0) {
-    throw new Error(`${label}.dataSchemaVersion must be a non-negative integer.`);
-  }
-  if (!Array.isArray(obj.sqliteDatabases)) {
-    throw new Error(`${label}.sqliteDatabases must be an array.`);
-  }
-  const sqliteDatabases = obj.sqliteDatabases.map((item, idx) => {
-    const db = asPlainObject(item, `${label}.sqliteDatabases[${idx}]`);
-    assertAllowedKeys(db, ["path", "userVersion"], `${label}.sqliteDatabases[${idx}]`);
-    if (typeof db.path !== "string" || db.path.trim() === "") {
-      throw new Error(`${label}.sqliteDatabases[${idx}].path must be a non-empty string.`);
-    }
-    if (typeof db.userVersion !== "number" || !Number.isInteger(db.userVersion) || db.userVersion < 0) {
-      throw new Error(`${label}.sqliteDatabases[${idx}].userVersion must be a non-negative integer.`);
-    }
-    return { path: db.path, userVersion: db.userVersion };
-  });
-  if (typeof obj.noteFormatVersion !== "number" || !Number.isInteger(obj.noteFormatVersion) || obj.noteFormatVersion < 0) {
-    throw new Error(`${label}.noteFormatVersion must be a non-negative integer.`);
-  }
-  if (!Array.isArray(obj.backupGlobs) || !obj.backupGlobs.every((g) => typeof g === "string")) {
-    throw new Error(`${label}.backupGlobs must be an array of strings.`);
-  }
-  if (!Array.isArray(obj.excludeGlobs) || !obj.excludeGlobs.every((g) => typeof g === "string")) {
-    throw new Error(`${label}.excludeGlobs must be an array of strings.`);
-  }
-  return {
-    format: STORAGE_CONTRACT_FORMAT,
-    app: obj.app,
-    dataSchemaVersion: obj.dataSchemaVersion,
-    sqliteDatabases,
-    noteFormatVersion: obj.noteFormatVersion,
-    backupGlobs: [...obj.backupGlobs],
-    excludeGlobs: [...obj.excludeGlobs],
   };
 }
 

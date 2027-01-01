@@ -51,10 +51,11 @@ export function prevBinaryPath(input: {
     return `${cleanActive}.prev`;
   }
   if (input.platform === "darwin") {
-    const dir = path.posix.dirname(cleanActive);
-    const base = path.posix.basename(cleanActive);
+    const pathImpl = cleanActive.includes("\\") && !cleanActive.includes("/") ? path.win32 : path.posix;
+    const dir = pathImpl.dirname(cleanActive);
+    const base = pathImpl.basename(cleanActive);
     const dotBase = base.startsWith(".") ? base : `.${base}`;
-    return path.posix.join(dir, `${dotBase}.prev`);
+    return pathImpl.join(dir, `${dotBase}.prev`);
   }
   if (input.platform === "win32") {
     return `${cleanActive}.prev`;

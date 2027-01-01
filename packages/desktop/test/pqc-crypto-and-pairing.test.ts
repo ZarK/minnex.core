@@ -1,4 +1,4 @@
-import crypto, { createHash, createHmac, createPrivateKey, createPublicKey, decapsulate, encapsulate, generateKeyPairSync } from "node:crypto";
+import crypto, { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_PAIRING_CLIENT_ID,
@@ -15,6 +15,7 @@ import {
   executePairingV2Handshake,
   exportMlKem768RawEk,
   importMlKem768RawEk,
+  isNativeMlKem768Supported,
   normalizePairingCode,
   openPairingV2Secret,
   respondPairingV2Server,
@@ -35,6 +36,7 @@ import {
   canonicalizeJcs,
   exportHybridPublicKeys,
   generateHybridKeyPair,
+  isNativeMlDsa65Supported,
   signHybridDocument,
   signReleaseCertificate,
   signRevocationList,
@@ -45,6 +47,8 @@ import {
   verifyRevocationList,
   zeroHybridPrivateKeys,
 } from "../src/update-crypto.js";
+
+const HAS_NATIVE_PQC = isNativeMlDsa65Supported() && isNativeMlKem768Supported();
 import { COMPILED_COLD_ROOT_KEYS, type ColdRootTrustAnchor } from "../src/update-keys.js";
 import {
   KEY_REVOCATION_FORMAT,
@@ -144,7 +148,7 @@ describe("Suite F: RFC 8032 Ed25519, FIPS 204 ML-DSA-65, and FIPS 203 ML-KEM-768
     }
   });
 
-  it("verifies FIPS 204 ML-DSA-65 exact sizes, round-trip, and rejects single-bit tampering", () => {
+  it.runIf(HAS_NATIVE_PQC)("verifies FIPS 204 ML-DSA-65 exact sizes, round-trip, and rejects single-bit tampering", () => {
     const pair = generateHybridKeyPair();
     try {
       expect(pair.ed25519PublicSpkiDer.length).toBe(ED25519_SPKI_DER_BYTES);
@@ -188,23 +192,23 @@ describe("Suite F: RFC 8032 Ed25519, FIPS 204 ML-DSA-65, and FIPS 203 ML-KEM-768
     }
   });
 
-  it("verifies FIPS 203 ML-KEM-768 raw ek extraction, Encaps/Decaps round-trip, and implicit rejection on tampered ciphertext", () => {
+  it.runIf(HAS_NATIVE_PQC)("verifies FIPS 203 ML-KEM-768 raw ek extraction, Encaps/Decaps round-trip, and implicit rejection on tampered ciphertext", () => {
     const kem = generateKeyPairSync("ml-kem-768");
     const rawEk = exportMlKem768RawEk(kem.publicKey);
     expect(rawEk.length).toBe(MLKEM768_EK_BYTES);
 
     const reimported = importMlKem768RawEk(rawEk);
-    const { ciphertext, sharedKey } = encapsulate(reimported);
+    const { ciphertext, sharedKey } = crypto.encapsulate(reimported);
     expect(ciphertext.length).toBe(MLKEM768_CT_BYTES);
     expect(sharedKey.length).toBe(MLKEM768_SS_BYTES);
 
-    const decapped = decapsulate(kem.privateKey, ciphertext);
+    const decapped = crypto.decapsulate(kem.privateKey, ciphertext);
     expect(decapped.equals(sharedKey)).toBe(true);
 
     // Tampered ciphertext produces a distinct pseudorandom secret (FIPS 203 implicit rejection).
     const badCt = Buffer.from(ciphertext);
     badCt[0] = badCt[0]! ^ 0xff;
-    const badSs = decapsulate(kem.privateKey, badCt);
+    const badSs = crypto.decapsulate(kem.privateKey, badCt);
     expect(badSs.length).toBe(MLKEM768_SS_BYTES);
     expect(badSs.equals(sharedKey)).toBe(false);
 
@@ -292,7 +296,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
     return { rootPair, releasePair, rootAnchor, cert, revocations, unsignedFeed, feed };
   }
 
-  it("verifies a complete Cold Root -> Release Cert -> Feed + Revocations chain and fails closed against unprovisioned default slot", () => {
+  it.runIf(HAS_NATIVE_PQC)("verifies a complete Cold Root -> Release Cert -> Feed + Revocations chain and fails closed against unprovisioned default slot", () => {
     const chain = buildSignedChain();
     try {
       const ok = verifyFeed(chain.feed, {
@@ -316,7 +320,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
     }
   });
 
-  it("rejects tampered payload, missing/bad signatures, wrong domain tag, expired cert, revoked keys, and sequence rollbacks", () => {
+  it.runIf(HAS_NATIVE_PQC)("rejects tampered payload, missing/bad signatures, wrong domain tag, expired cert, revoked keys, and sequence rollbacks", () => {
     const chain = buildSignedChain();
     try {
       // 1. Tampered payload
@@ -463,7 +467,7 @@ describe("Suite F: Hybrid Post-Quantum LAN Pairing (minnex-pair-v2: SPAKE2 P-256
     expect(derived.cA.equals(createHmac("sha256", expectedKcA).update(derived.transcriptV2).digest())).toBe(true);
   });
 
-  it("completes a full client <-> server minnex-pair-v2 handshake and seals/opens the bearer token", async () => {
+  it.runIf(HAS_NATIVE_PQC)("completes a full client <-> server minnex-pair-v2 handshake and seals/opens the bearer token", async () => {
     const code = "W4X7-Y9Z2";
     const sessionId = "hs_0123456789abcdef01234567";
     const secretToken = "minnex_device_token_super_secret_43_chars_ok";
@@ -518,7 +522,7 @@ describe("Suite F: Hybrid Post-Quantum LAN Pairing (minnex-pair-v2: SPAKE2 P-256
     expect(result.tlsCertSha256).toBe(sampleCertSha);
   });
 
-  it("rejects wrong pairing code, tampered ML-KEM ciphertext, TLS cert mismatch, and AAD/token tampering", () => {
+  it.runIf(HAS_NATIVE_PQC)("rejects wrong pairing code, tampered ML-KEM ciphertext, TLS cert mismatch, and AAD/token tampering", () => {
     const client = startPairingV2Client("AAAA-BBBB");
     const serverWrongCode = respondPairingV2Server("CCCC-DDDD", {
       pA: client.publicShareA,
@@ -569,28 +573,30 @@ describe("Suite F: Hybrid Post-Quantum LAN Pairing (minnex-pair-v2: SPAKE2 P-256
     ).toThrow(PairingDowngradeError);
 
     // Server advertising v2 in /pair/info but replying v1 in /pair/start MUST be refused.
-    await expect(
-      executePairingV2Handshake({
-        pairingCode: "W4X7-Y9Z2",
-        deviceLabel: "Laptop",
-        deviceKind: "desktop",
-        transport: {
-          async getInfo() {
-            return { supportedPairingProtocols: [PAIRING_PROTOCOL_V2, PAIRING_PROTOCOL_V1], tlsCertSha256: sampleCertSha };
+    if (HAS_NATIVE_PQC) {
+      await expect(
+        executePairingV2Handshake({
+          pairingCode: "W4X7-Y9Z2",
+          deviceLabel: "Laptop",
+          deviceKind: "desktop",
+          transport: {
+            async getInfo() {
+              return { supportedPairingProtocols: [PAIRING_PROTOCOL_V2, PAIRING_PROTOCOL_V1], tlsCertSha256: sampleCertSha };
+            },
+            async startPair() {
+              return {
+                sessionId: "hs_downgrade",
+                protocol: PAIRING_PROTOCOL_V1,
+                pB: Buffer.alloc(65, 4).toString("base64"),
+                tlsCertSha256: sampleCertSha,
+              };
+            },
+            async finishPair() {
+              throw new Error("should not reach finishPair");
+            },
           },
-          async startPair() {
-            return {
-              sessionId: "hs_downgrade",
-              protocol: PAIRING_PROTOCOL_V1,
-              pB: Buffer.alloc(65, 4).toString("base64"),
-              tlsCertSha256: sampleCertSha,
-            };
-          },
-          async finishPair() {
-            throw new Error("should not reach finishPair");
-          },
-        },
-      }),
-    ).rejects.toThrow(PairingDowngradeError);
+        }),
+      ).rejects.toThrow(PairingDowngradeError);
+    }
   });
 });

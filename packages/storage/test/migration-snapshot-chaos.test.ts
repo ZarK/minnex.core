@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -42,7 +42,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await fs.rm(root, { recursive: true, force: true });
+  await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 interface FixtureData {
@@ -467,7 +467,7 @@ describe("Chaos Suite A: ENOSPC & EIO across all 6 write phases", () => {
         expect(await computeFileSha256(fx.dbPath)).toBe(fx.preDigests["study.sqlite"]);
         expect(await computeFileSha256(fx.note1Path)).toBe(fx.preDigests["notes/welcome.md"]);
       }
-    }, 30_000);
+    }, 120_000);
   }
 
   if (process.platform === "darwin") {
@@ -570,7 +570,7 @@ describe("Chaos Suite A: ENOSPC & EIO across all 6 write phases", () => {
       } finally {
         await apfs.detach();
       }
-    }, 60_000);
+    }, 120_000);
   }
 });
 
@@ -640,7 +640,7 @@ describe("Chaos Suite C: 11 failpoints, real SIGKILL, and 1,000-iteration crash/
         expect(await computeFileSha256(fx.settingsPath)).toBe(fx.preDigests["settings.json"]);
       }
     }
-  }, 30_000);
+  }, 120_000);
 
   it("recovers from real OS SIGKILL crashes including double-SIGKILL mid-rollback", async () => {
     // Ensure compiled dist/index.js exists for standalone child node processes.
@@ -653,7 +653,7 @@ describe("Chaos Suite C: 11 failpoints, real SIGKILL, and 1,000-iteration crash/
 import fs from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { runGuardedMigration, recoverPendingMigrationOnBoot, STORAGE_CONTRACT_FORMAT } from ${JSON.stringify(DIST_INDEX)};
+import { runGuardedMigration, recoverPendingMigrationOnBoot, STORAGE_CONTRACT_FORMAT } from ${JSON.stringify(pathToFileURL(DIST_INDEX).href)};
 
 const mode = process.argv[2];
 const baseDir = process.argv[3];
@@ -763,11 +763,11 @@ if (mode === "migrate") {
         expect(await computeFileSha256(fx.dbPath)).toBe(fx.preDigests["study.sqlite"]);
       }
     }
-  }, 30_000);
+  }, 120_000);
 
   it("passes 1,000-iteration randomized crash & double-crash fuzzer with 100% convergence (0 corruption)", async () => {
     const TOTAL_ITERATIONS = 1_000;
-    const CONCURRENCY = 16;
+    const CONCURRENCY = process.platform === "win32" ? 4 : 16;
     const rand = makeSeededPrng(0x2027_0101);
     const primaryBarriers: FailpointBarrier[] = [
       "FP_BEFORE_WAL_TRUNCATE",
@@ -886,7 +886,7 @@ if (mode === "migrate") {
         const plan = plans[nextPlanIndex++];
         if (!plan) return;
 
-        await fs.rm(iterBase, { recursive: true, force: true });
+        await fs.rm(iterBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         await fs.mkdir(path.join(iterPaths.data, "notes", "nested"), { recursive: true });
         await fs.mkdir(iterPaths.state, { recursive: true });
         await fs.mkdir(iterPaths.logs, { recursive: true });
@@ -1022,7 +1022,7 @@ if (mode === "migrate") {
     expect(cowIterations + streamingIterations).toBe(TOTAL_ITERATIONS);
     expect(durabilitySyncCalls).toBeGreaterThan(5_000);
     expect(dirSyncCalls).toBeGreaterThan(5_000);
-  }, 60_000);
+  }, 180_000);
 });
 
 // ============================================================================

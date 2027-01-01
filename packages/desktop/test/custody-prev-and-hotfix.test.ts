@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -28,12 +28,15 @@ import {
 import {
   exportHybridPublicKeys,
   generateHybridKeyPair,
+  isNativeMlDsa65Supported,
   signReleaseCertificate,
   signRevocationList,
   signUpdateFeed,
   verifyFeed,
   zeroHybridPrivateKeys,
 } from "../src/update-crypto.js";
+
+const HAS_NATIVE_PQC = isNativeMlDsa65Supported();
 import type { ColdRootTrustAnchor } from "../src/update-keys.js";
 import {
   KEY_REVOCATION_FORMAT,
@@ -121,7 +124,7 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     }
   });
 
-  it("encrypts and decrypts Tier C offline key bundles with AES-256-GCM + scrypt (N=131072, r=8, p=1) and fails closed on wrong passphrase or tamper", () => {
+  it.runIf(HAS_NATIVE_PQC)("encrypts and decrypts Tier C offline key bundles with AES-256-GCM + scrypt (N=131072, r=8, p=1) and fails closed on wrong passphrase or tamper", () => {
     const pair = generateHybridKeyPair();
     const pub = exportHybridPublicKeys(pair);
     try {
@@ -168,7 +171,7 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     }
   });
 
-  it("loads keys via Tier A (service account in env only), falls back cleanly to Tier B (anti-deadlock env strip) on Tier A failure, and zeroes buffers in finally", async () => {
+  it.runIf(HAS_NATIVE_PQC)("loads keys via Tier A (service account in env only), falls back cleanly to Tier B (anti-deadlock env strip) on Tier A failure, and zeroes buffers in finally", async () => {
     const dir = scratch("minnex-3tier-");
     const provisioned = provisionUpdateKeys({
       outDir: dir,
@@ -276,7 +279,7 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     tierC.zero();
   });
 
-  it("executes full provision -> sign-release -> revoke-signing-key flow via Tier C offline vault and CLI", async () => {
+  it.runIf(HAS_NATIVE_PQC)("executes full provision -> sign-release -> revoke-signing-key flow via Tier C offline vault and CLI", async () => {
     const dir = scratch("minnex-ceremony-");
     const keysDir = path.join(dir, "keys");
     const pass = "ceremony-offline-passphrase";
@@ -439,7 +442,7 @@ describe(".prev binary retention & < 1 s offline atomic restore", () => {
           err.code = "EACCES";
           throw err;
         }
-        require("node:fs").renameSync(from, to);
+        renameSync(from, to);
       },
     });
     expect(macFallback.usedFallbackPath).toBe(true);
@@ -461,7 +464,7 @@ describe(".prev binary retention & < 1 s offline atomic restore", () => {
         renameFn: (from, to) => {
           step++;
           if (step === 2) throw new Error("simulated EIO on second rename");
-          require("node:fs").renameSync(from, to);
+          renameSync(from, to);
         },
       }),
     ).toThrow(/simulated EIO/);
@@ -496,7 +499,7 @@ describe("Out-of-band hybrid-PQC-verified Minnex.Node security hot-swap", () => 
     return { archive, sha256, bytes };
   }
 
-  it("hot-swaps installed Minnex.Node on a dual-PQC-signed security feed, retains node.prev, and rejects tampering/revocations", async () => {
+  it.runIf(HAS_NATIVE_PQC)("hot-swaps installed Minnex.Node on a dual-PQC-signed security feed, retains node.prev, and rejects tampering/revocations", async () => {
     const target = serviceTarget();
     const dir = scratch("minnex-hotfix-");
     const servicesDir = path.join(dir, "services");

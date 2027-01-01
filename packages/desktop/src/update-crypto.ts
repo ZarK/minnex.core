@@ -129,6 +129,20 @@ export function buildSigningInput(domainTag: string, document: Record<string, un
 // ---------------------------------------------------------------------------------------------------------------
 // Hybrid Ed25519 + ML-DSA-65 Key Generation, Signing & Mandatory Dual Verification
 
+let nativeMlDsa65Cache: boolean | null = null;
+
+/** True when the current Node.js runtime supports native FIPS 204 ML-DSA-65 signatures (Node >= 24.7.0 / OpenSSL 3.5). */
+export function isNativeMlDsa65Supported(): boolean {
+  if (nativeMlDsa65Cache !== null) return nativeMlDsa65Cache;
+  try {
+    generateKeyPairSync("ml-dsa-65");
+    nativeMlDsa65Cache = true;
+  } catch {
+    nativeMlDsa65Cache = false;
+  }
+  return nativeMlDsa65Cache;
+}
+
 /** Generates a fresh hybrid Ed25519 + FIPS 204 ML-DSA-65 keypair using Node 24 native node:crypto. */
 export function generateHybridKeyPair(): HybridKeyPair {
   const ed = generateKeyPairSync("ed25519");

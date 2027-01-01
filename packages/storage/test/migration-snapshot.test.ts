@@ -59,7 +59,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  await fs.rm(root, { recursive: true, force: true });
+  await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 function makePaths(sub = "app") {
@@ -236,8 +236,14 @@ describe("wire schemas and durable atomic JSON writes", () => {
     await fs.writeFile(path.join(dataDir, "notes", "sub", "one.md.restoring"), "temp");
     await fs.mkdir(path.join(dataDir, ".backups", "old"), { recursive: true });
     await fs.writeFile(path.join(dataDir, ".backups", "old", "study.sqlite"), "old-backup");
-    await fs.writeFile(path.join(root, "outside.md"), "secret");
-    await fs.symlink(path.join(root, "outside.md"), path.join(dataDir, "notes", "escape.md"));
+    if (process.platform === "win32") {
+      await fs.mkdir(path.join(root, "outside-dir"), { recursive: true });
+      await fs.writeFile(path.join(root, "outside-dir", "escape.md"), "secret");
+      await fs.symlink(path.join(root, "outside-dir"), path.join(dataDir, "notes", "escape-dir"), "junction");
+    } else {
+      await fs.writeFile(path.join(root, "outside.md"), "secret");
+      await fs.symlink(path.join(root, "outside.md"), path.join(dataDir, "notes", "escape.md"));
+    }
 
     const contract: StorageContract = {
       format: STORAGE_CONTRACT_FORMAT,
@@ -289,7 +295,9 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     ]);
     await fs.mkdir(path.join(paths.data, "notes"), { recursive: true });
     await fs.writeFile(path.join(paths.data, "notes", "a.md"), "Hello v1\n", { mode: 0o640 });
-    await fs.writeFile(path.join(paths.data, "readonly.json"), '{"v":1}\n', { mode: 0o444 });
+    await fs.writeFile(path.join(paths.data, "readonly.json"), '{"v":1}\n', {
+      mode: process.platform === "win32" ? 0o644 : 0o444,
+    });
 
     const contract: StorageContract = {
       format: STORAGE_CONTRACT_FORMAT,

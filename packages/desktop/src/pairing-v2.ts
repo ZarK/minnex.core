@@ -1,17 +1,55 @@
-import {
+import crypto, {
   createCipheriv,
   createDecipheriv,
   createHash,
   createHmac,
   createPublicKey,
-  decapsulate,
-  encapsulate,
   generateKeyPairSync,
   hkdfSync,
   randomBytes,
   timingSafeEqual,
   type KeyObject,
 } from "node:crypto";
+
+type MlKemCryptoModule = {
+  encapsulate?: (key: KeyObject) => { ciphertext: Buffer; sharedKey: Buffer };
+  decapsulate?: (key: KeyObject, ciphertext: Uint8Array) => Buffer;
+};
+
+let nativeMlKem768Cache: boolean | null = null;
+
+/** True when the current Node.js runtime supports native FIPS 203 ML-KEM-768 encapsulation (Node >= 24.7.0 / OpenSSL 3.5). */
+export function isNativeMlKem768Supported(): boolean {
+  if (nativeMlKem768Cache !== null) return nativeMlKem768Cache;
+  const mod = crypto as unknown as MlKemCryptoModule;
+  if (typeof mod.encapsulate !== "function" || typeof mod.decapsulate !== "function") {
+    nativeMlKem768Cache = false;
+    return false;
+  }
+  try {
+    generateKeyPairSync("ml-kem-768");
+    nativeMlKem768Cache = true;
+  } catch {
+    nativeMlKem768Cache = false;
+  }
+  return nativeMlKem768Cache;
+}
+
+function mlKemEncapsulate(key: KeyObject): { ciphertext: Buffer; sharedKey: Buffer } {
+  const fn = (crypto as unknown as MlKemCryptoModule).encapsulate;
+  if (typeof fn !== "function") {
+    throw new Error("Post-quantum ML-KEM-768 encapsulation requires Node.js >= 24.7.0 (OpenSSL 3.5).");
+  }
+  return fn(key);
+}
+
+function mlKemDecapsulate(key: KeyObject, ciphertext: Uint8Array): Buffer {
+  const fn = (crypto as unknown as MlKemCryptoModule).decapsulate;
+  if (typeof fn !== "function") {
+    throw new Error("Post-quantum ML-KEM-768 decapsulation requires Node.js >= 24.7.0 (OpenSSL 3.5).");
+  }
+  return fn(key, ciphertext);
+}
 
 /**
  * Hybrid Post-Quantum LAN Pairing (`minnex-pair-v2`: RFC 9382 SPAKE2 over NIST P-256 + FIPS 203 ML-KEM-768)
@@ -478,7 +516,7 @@ export function startPairingV2Client(
       if (kPoint.isInfinity) {
         throw new Error("Invalid SPAKE2 shared point.");
       }
-      const mlkem768Ss = Buffer.from(decapsulate(kem.privateKey, mlkem768Ct));
+      const mlkem768Ss = Buffer.from(mlKemDecapsulate(kem.privateKey, mlkem768Ct));
       let derived: PairingV2DerivedKeys;
       try {
         derived = derivePairingV2Keys({
@@ -566,7 +604,7 @@ export function respondPairingV2Server(
     throw new Error("Invalid SPAKE2 shared point.");
   }
 
-  const enc = encapsulate(ekKey);
+  const enc = mlKemEncapsulate(ekKey);
   const mlkem768Ct = Buffer.from(enc.ciphertext);
   const mlkem768Ss = Buffer.from(enc.sharedKey);
   let derived: PairingV2DerivedKeys;
