@@ -106,6 +106,7 @@ export type {
   SnapshotManifest,
   SnapshotManifestFile,
   SnapshotMode,
+  SnapshotPreMigrationInventory,
   SnapshotSqliteMeta,
 } from "./migration-journal.js";
 export {

@@ -1191,6 +1191,64 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     expect(await snapshotTreeInventory(secondCrashPaths.data)).toEqual(pre2);
   });
 
+  it("Section 5 regression (preMigrationInventory): removes newly created files/dirs outside backupGlobs while preserving pre-existing empty dirs and unmanaged files", async () => {
+    const paths = makePaths("section5-narrow-globs");
+    const dbPath = path.join(paths.data, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "Original"]]);
+    await fs.mkdir(path.join(paths.data, "library"), { recursive: true });
+    await fs.mkdir(path.join(paths.data, "notes", "empty-notebook"), { recursive: true });
+    await fs.mkdir(path.join(paths.data, "unmanaged"), { recursive: true });
+    await fs.writeFile(path.join(paths.data, "library", "personal.restoring"), "personal-restoring-data\n");
+    await fs.writeFile(path.join(paths.data, "notes", "note1.md"), "note1-v1\n");
+    await fs.writeFile(path.join(paths.data, "notes", "old.md"), "old-v1\n");
+    await fs.writeFile(path.join(paths.data, "unmanaged", "keep.txt"), "unmanaged-preexisting\n");
+    await checkpointSqliteDatabase(dbPath);
+
+    // Narrow backupGlobs matching real Study/Photos contracts (does NOT include indexes/** or unmanaged/**).
+    const narrowContract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["study.sqlite", "library/**", "notes/**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    const preInventory = await snapshotTreeInventory(paths.data);
+    expect(preInventory.dirs).toContain("notes/empty-notebook");
+    expect(Object.keys(preInventory.files)).toContain("unmanaged/keep.txt");
+
+    const res = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract: narrowContract,
+      fromVersion: "0.9.1",
+      toVersion: "0.9.2",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir }) => {
+        await fs.writeFile(path.join(dataDir, "notes", "note1.md"), "note1-v2\n");
+        await fs.rename(path.join(dataDir, "notes", "old.md"), path.join(dataDir, "notes", "renamed.md"));
+        // Also rename a pre-existing empty directory during the failed migration!
+        await fs.rename(path.join(dataDir, "notes", "empty-notebook"), path.join(dataDir, "notes", "moved-empty"));
+        // Create a brand-new directory + file OUTSIDE backupGlobs!
+        await fs.mkdir(path.join(dataDir, "indexes", "nested"), { recursive: true });
+        await fs.writeFile(path.join(dataDir, "indexes", "new.idx"), "v2-index");
+        await fs.writeFile(path.join(dataDir, "indexes", "nested", "shard.bin"), "shard");
+        throw new Error("Simulated failure after creating indexes/new.idx outside backupGlobs");
+      },
+    });
+
+    expect(res.outcome).toBe("rolled_back");
+    expect(res.manifest.preMigrationInventory).toBeDefined();
+    expect(fsSync.existsSync(path.join(paths.data, "indexes"))).toBe(false);
+    expect(fsSync.existsSync(path.join(paths.data, "notes", "renamed.md"))).toBe(false);
+    expect(fsSync.existsSync(path.join(paths.data, "notes", "empty-notebook"))).toBe(true);
+    expect(await fs.readFile(path.join(paths.data, "unmanaged", "keep.txt"), "utf8")).toBe("unmanaged-preexisting\n");
+    expect(await fs.readFile(path.join(paths.data, "library", "personal.restoring"), "utf8")).toBe("personal-restoring-data\n");
+    expect(await snapshotTreeInventory(paths.data)).toEqual(preInventory);
+  });
+
   it("Section 5 regression: budgets streaming-copy preflight for 2x+headroom and completes bounded-peak 2x restore on tight-quota volumes", async () => {
     // (1) Preflight math check: 100 GiB DB requires 100 GiB + 100 GiB + 20 GiB = 220 GiB; 120 GiB + 100 MiB MUST fail!
     const paths100 = makePaths("section5-preflight-100g");

@@ -21,6 +21,7 @@ import {
   type SnapshotManifest,
   type SnapshotManifestFile,
   type SnapshotMode,
+  type SnapshotPreMigrationInventory,
   type SnapshotSqliteMeta,
 } from "./migration-journal.js";
 import type { MinnexPaths } from "./paths.js";
@@ -954,6 +955,157 @@ async function sweepTxRestoreDirectory(backupsDir: string, ops: MigrationFsOps):
   await ops.fsyncDirectory?.(backupsDir).catch(() => undefined);
 }
 
+function isDeclaredSqliteSidecar(relativePath: string, sqlitePaths: ReadonlySet<string>): boolean {
+  for (const dbPath of sqlitePaths) {
+    if (relativePath === `${dbPath}-wal` || relativePath === `${dbPath}-shm` || relativePath === `${dbPath}-journal`) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Captures the complete non-excluded file and directory inventory of `dataDir` at snapshot time
+ * (excluding `.backups/**`, symlinks, `contract.excludeGlobs`, and declared SQLite sidecars).
+ * Preserves pre-existing empty directories and pre-existing non-backed-up files while allowing
+ * whole-state rollback to remove every file/directory created anywhere inside `dataDir` by a failed migration.
+ */
+async function capturePreMigrationInventory(
+  dataDir: string,
+  contract: StorageContract,
+): Promise<SnapshotPreMigrationInventory> {
+  const validated = parseStorageContract(contract);
+  const sqliteSet = new Set(validated.sqliteDatabases.map((db) => db.path));
+  const absDataDir = path.resolve(dataDir);
+  const files: string[] = [];
+  const dirs: string[] = [];
+
+  async function walk(absDir: string, relPrefix: string): Promise<void> {
+    let entries;
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const rel = relPrefix.length === 0 ? entry.name : `${relPrefix}/${entry.name}`;
+      if (rel === ".backups" || rel.startsWith(".backups/")) continue;
+      const abs = path.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        if (validated.excludeGlobs.some((g) => matchRelativeGlob(rel, g) || matchRelativeGlob(`${rel}/`, g))) continue;
+        dirs.push(rel);
+        await walk(abs, rel);
+      } else if (entry.isFile()) {
+        if (isDeclaredSqliteSidecar(rel, sqliteSet)) continue;
+        if (validated.excludeGlobs.some((g) => matchRelativeGlob(rel, g))) continue;
+        files.push(rel);
+      }
+    }
+  }
+
+  await walk(absDataDir, "");
+  files.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  dirs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { files, dirs };
+}
+
+async function removeExtraneousFromInventory(
+  dataDir: string,
+  inventory: SnapshotPreMigrationInventory,
+  contract: StorageContract | undefined,
+  manifest: SnapshotManifest,
+  ops: MigrationFsOps,
+): Promise<void> {
+  const absDataDir = path.resolve(dataDir);
+  const validated = contract ? parseStorageContract(contract) : undefined;
+  const excludeGlobs = validated?.excludeGlobs ?? [".backups/**"];
+  const sqliteSet = new Set<string>(validated?.sqliteDatabases.map((db) => db.path) ?? []);
+  for (const entry of manifest.files) {
+    if (entry.kind === "sqlite") sqliteSet.add(entry.relativePath);
+  }
+
+  for (const dbRel of sqliteSet) {
+    const dbPath = path.join(absDataDir, ...dbRel.split("/"));
+    await removeSqliteSidecars(dbPath, ops).catch(() => undefined);
+  }
+
+  const allowedFiles = new Set<string>(inventory.files);
+  const allowedDirs = new Set<string>(inventory.dirs);
+  for (const file of manifest.files) {
+    allowedFiles.add(file.relativePath);
+    const parts = file.relativePath.split("/");
+    for (let len = 1; len < parts.length; len++) {
+      allowedDirs.add(parts.slice(0, len).join("/"));
+    }
+  }
+
+  const dirtyParentAbsDirs = new Set<string>();
+  const extraneousDirs: Array<{ rel: string; abs: string }> = [];
+
+  async function walk(absDir: string, relPrefix: string): Promise<void> {
+    let entries;
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const rel = relPrefix.length === 0 ? entry.name : `${relPrefix}/${entry.name}`;
+      if (rel === ".backups" || rel.startsWith(".backups/")) continue;
+      const abs = path.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        if (excludeGlobs.some((g) => matchRelativeGlob(rel, g) || matchRelativeGlob(`${rel}/`, g))) continue;
+        await walk(abs, rel);
+        if (!allowedDirs.has(rel)) {
+          extraneousDirs.push({ rel, abs });
+        }
+      } else if (entry.isFile()) {
+        if (isDeclaredSqliteSidecar(rel, sqliteSet)) {
+          await ops.rm(abs, { force: true }).catch(() => undefined);
+          continue;
+        }
+        if (excludeGlobs.some((g) => matchRelativeGlob(rel, g))) continue;
+        if (!allowedFiles.has(rel)) {
+          await ops.rm(abs, { force: true });
+          dirtyParentAbsDirs.add(path.dirname(abs));
+        }
+      }
+    }
+  }
+
+  await walk(absDataDir, "");
+
+  // Remove extraneous directories deepest-first; pre-existing empty dirs in allowedDirs are 100% preserved.
+  extraneousDirs.sort((a, b) => b.rel.split("/").length - a.rel.split("/").length || (a.rel < b.rel ? -1 : 1));
+  for (const dir of extraneousDirs) {
+    try {
+      await fs.rmdir(dir.abs);
+      dirtyParentAbsDirs.add(path.dirname(dir.abs));
+      dirtyParentAbsDirs.delete(dir.abs);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOTEMPTY" && code !== "EEXIST" && code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+
+  for (const dirRel of inventory.dirs) {
+    const absDir = path.join(absDataDir, ...dirRel.split("/"));
+    await ops.mkdir(absDir, { recursive: true });
+    dirtyParentAbsDirs.add(path.dirname(absDir));
+  }
+
+  for (const dir of dirtyParentAbsDirs) {
+    await ops.fsyncDirectory?.(dir).catch(() => undefined);
+  }
+}
+
 async function removeExtraneousManagedEntries(
   dataDir: string,
   contract: StorageContract,
@@ -1237,6 +1389,7 @@ async function executeSnapshotPhasesBCD(params: {
 
   const stagedSubdirs = new Set<string>([stagingDir]);
   const manifestFiles: SnapshotManifestFile[] = [];
+  const preMigrationInventory = await capturePreMigrationInventory(dataDir, contract);
 
   try {
     for (let i = 0; i < targets.length; i++) {
@@ -1333,6 +1486,7 @@ async function executeSnapshotPhasesBCD(params: {
       totalBytes,
       files: manifestFiles,
       contract,
+      preMigrationInventory,
     };
 
     await onFailpoint?.("FP_BEFORE_MANIFEST_COMMIT", { phase: "snapshotting" });
@@ -1569,9 +1723,12 @@ export async function restoreMigrationSnapshot(
   }
   await sweepTxRestoreDirectory(backupsDir, ops).catch(() => undefined);
 
-  // Whole-state rollback: delete every managed file (and newly created empty managed subdir) that did
-  // not exist in the pre-migration snapshot BEFORE copying snapshot entries back in.
-  if (effectiveContract !== undefined) {
+  // Whole-state rollback: delete every newly created file and directory absent from preMigrationInventory
+  // (preserving pre-existing empty directories and untouched pre-existing non-backed-up files).
+  // Falls back to contract-based managed cleanup for legacy manifests without preMigrationInventory.
+  if (manifest.preMigrationInventory !== undefined) {
+    await removeExtraneousFromInventory(options.dataDir, manifest.preMigrationInventory, effectiveContract, manifest, ops);
+  } else if (effectiveContract !== undefined) {
     await removeExtraneousManagedEntries(options.dataDir, effectiveContract, manifest, ops);
   }
 
