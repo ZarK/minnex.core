@@ -318,7 +318,8 @@ describe("open", () => {
   it("starts the program without ELECTRON_RUN_AS_NODE and the shell's variables", async () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "minnex-open-"));
     const out = path.join(dir, "env.json");
-    const script = `require('fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify({ runAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null, app: process.env.MINNEX_DESKTOP_APP ?? null }))`;
+    const tmp = `${out}.tmp`;
+    const script = `const fs=require('fs');fs.writeFileSync(${JSON.stringify(tmp)}, JSON.stringify({ runAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null, app: process.env.MINNEX_DESKTOP_APP ?? null }));fs.renameSync(${JSON.stringify(tmp)}, ${JSON.stringify(out)})`;
     await openDesktopApp({ executable: process.execPath, args: ["-e", script], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", MINNEX_DESKTOP_APP: "photos" } });
     for (let i = 0; i < 100 && !existsSync(out); i++) await new Promise((r) => setTimeout(r, 50));
     expect(JSON.parse(readFileSync(out, "utf8"))).toEqual({ runAsNode: null, app: null });

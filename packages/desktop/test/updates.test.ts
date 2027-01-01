@@ -6,7 +6,30 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { UPDATES_ENV, UPDATE_SETTINGS_SCHEMA, UpdateController, channelOfVersion, parseUpdateFeed, readUpdateSettings, updateSupport, writeUpdateSettings, type UpdateState, type UpdaterLike } from "../src/updates.js";
+import {
+  UPDATES_ENV,
+  UPDATE_INTERVAL_MS,
+  UPDATE_JITTER_MAX_MS,
+  UPDATE_SETTINGS_SCHEMA,
+  UPDATE_SETTINGS_V2_SCHEMA,
+  UpdateController,
+  canSelfUpdate,
+  channelOfVersion,
+  defaultUpdateFeed,
+  parseUpdateFeed,
+  readUpdateSettings,
+  readUpdateStateFile,
+  resolveEffectiveUpdatePlan,
+  updateSupport,
+  verifyDownloadedArtifact,
+  writeUpdateSettings,
+  writeUpdateStateFile,
+  type UpdateState,
+  type UpdaterLike,
+} from "../src/updates.js";
+import { builderConfig } from "../src/builder.js";
+import { checkUpdateFiles, updateFileName } from "../src/release.js";
+import { UPDATE_FEED_FORMAT, RELEASE_MANIFEST_FORMAT, SIGNING_CERT_FORMAT, type ReleaseManifest, type UpdateFeedDocument } from "../src/update-schemas.js";
 
 const scratchDirs: string[] = [];
 
@@ -155,19 +178,38 @@ describe("update controller", () => {
     expect(updater.feed).toEqual({ provider: "github", owner: "ZarK", repo: "minnex.photos" });
   });
 
-  it("checks soon after the start and then every 6 hours", async () => {
-    const t = controller("1.0.0");
+  it("checks soon after the start and then every 24 hours (+ [0, 30m] jitter)", async () => {
+    const t = controller("1.0.0", { random: () => 0.5 });
     t.c.start();
     expect(t.live().map((x) => x.ms)).toEqual([30_000]);
     t.live()[0]?.callback();
     await vi_flush();
     expect(t.updater.calls).toHaveLength(1);
-    expect(t.live().map((x) => x.ms)).toEqual([6 * 60 * 60 * 1000]);
+    expect(t.live().map((x) => x.ms)).toEqual([UPDATE_INTERVAL_MS + Math.floor(0.5 * UPDATE_JITTER_MAX_MS)]);
     t.live()[0]?.callback();
     await vi_flush();
     expect(t.updater.calls).toHaveLength(2);
-    expect(t.live().map((x) => x.ms)).toEqual([6 * 60 * 60 * 1000]);
+    expect(t.live().map((x) => x.ms)).toEqual([UPDATE_INTERVAL_MS + Math.floor(0.5 * UPDATE_JITTER_MAX_MS)]);
     t.c.stop();
+    expect(t.live()).toHaveLength(0);
+  });
+
+  it("respects Offline-only mode by stopping polling and blocking checkNow/installNow", async () => {
+    const t = controller("1.0.0", { offlineOnly: true });
+    expect(t.c.state).toEqual({ status: "off" });
+    expect(t.updater.autoInstallOnAppQuit).toBe(false);
+    t.c.start();
+    t.live()[0]?.callback();
+    await vi_flush();
+    expect(t.updater.calls).toHaveLength(0);
+    expect(await t.c.checkNow()).toEqual({ status: "off" });
+
+    // Turning Offline-only off resumes polling cleanly.
+    t.c.setOfflineOnly(false);
+    expect(t.c.state).toEqual({ status: "idle" });
+    expect(t.live().map((x) => x.ms)).toEqual([0]);
+    t.c.setOfflineOnly(true);
+    expect(t.c.state).toEqual({ status: "off" });
     expect(t.live()).toHaveLength(0);
   });
 
@@ -539,5 +581,317 @@ describe("electron-updater against a local GitHub-style feed", () => {
     server?.close();
     const beta = await run("1.0.0", releases, "beta");
     expect(await beta.c.checkNow()).toEqual({ status: "ready", version: "1.1.0-rc.1" });
+  });
+});
+
+describe("5-category urgency resolver, macOS .zip self-update, minnex.updates/2, and artifact digest verification", () => {
+  function sampleRelease(overrides: Partial<ReleaseManifest> & { version: string; category: ReleaseManifest["category"] }): ReleaseManifest {
+    return {
+      format: RELEASE_MANIFEST_FORMAT,
+      app: "photos",
+      channel: "latest",
+      releasedAt: "2027-01-10T00:00:00Z",
+      platforms: ["all"],
+      summary: "General stability and performance improvements for the library.",
+      wireProtocolVersion: 2,
+      ...overrides,
+    };
+  }
+
+  function sampleFeed(releases: ReleaseManifest[], latestVersion: string, betaVersion?: string): UpdateFeedDocument {
+    return {
+      format: UPDATE_FEED_FORMAT,
+      app: "photos",
+      feedSequence: 4,
+      publishedAt: "2027-01-15T12:00:00Z",
+      revocationsUrl: "https://minnex.app/updates/revocations.json",
+      channels: {
+        latest: {
+          version: latestVersion,
+          artifacts: {
+            "osx-arm64:mac-zip": {
+              filename: `Minnex.Photos-${latestVersion}-macos-arm64.zip`,
+              url: `https://minnex.app/updates/photos/download/${latestVersion}/Minnex.Photos-${latestVersion}-macos-arm64.zip`,
+              sizeBytes: 1024,
+              sha256: "a".repeat(64),
+            },
+            "win-x64:nsis": {
+              filename: `Minnex.Photos-${latestVersion}-windows-x64.exe`,
+              url: `https://minnex.app/updates/photos/download/${latestVersion}/Minnex.Photos-${latestVersion}-windows-x64.exe`,
+              sizeBytes: 2048,
+              sha256: "b".repeat(64),
+            },
+          },
+        },
+        ...(betaVersion
+          ? {
+              beta: {
+                version: betaVersion,
+                artifacts: {},
+              },
+            }
+          : {}),
+      },
+      releases,
+      signingCert: {
+        format: SIGNING_CERT_FORMAT,
+        keyId: "release-2027-v1",
+        issuerRootKeyId: "root-2027-v1",
+        purpose: "update-feed-signing",
+        notBefore: "2027-01-01T00:00:00Z",
+        notAfter: "2028-01-01T00:00:00Z",
+        publicKeys: {
+          ed25519SpkiBase64: "A".repeat(60),
+          mldsa65SpkiBase64: "B".repeat(2632),
+        },
+        signatures: {
+          ed25519: "C".repeat(88),
+          mldsa65: "D".repeat(4412),
+        },
+      },
+      signatures: {
+        ed25519: "E".repeat(88),
+        mldsa65: "F".repeat(4412),
+      },
+    };
+  }
+
+  it("provides default https://minnex.app/updates/<app> feed URL and migrates minnex.updates/1 to minnex.updates/2", () => {
+    expect(defaultUpdateFeed("photos")).toEqual({ provider: "generic", url: "https://minnex.app/updates/photos" });
+    const file = path.join(scratch(), "updates.json");
+    writeFileSync(file, JSON.stringify({ schema: UPDATE_SETTINGS_SCHEMA, enabled: false, channel: "beta" }));
+    const migrated = readUpdateStateFile(file, "1.0.0");
+    expect(migrated.schema).toBe(UPDATE_SETTINGS_V2_SCHEMA);
+    expect(migrated.enabled).toBe(false);
+    expect(migrated.channel).toBe("beta");
+    expect(migrated.rolledBackVersions).toEqual({});
+    expect(migrated.lastFeedSequence).toBe(0);
+
+    writeUpdateStateFile(file, {
+      ...migrated,
+      lastFeedSequence: 7,
+      rolledBackVersions: {
+        "0.9.8": { fromVersion: "0.9.7", rolledBackAt: "2027-01-16T00:00:00Z", reason: "disk_full" },
+      },
+    });
+    expect(readUpdateStateFile(file, "1.0.0").lastFeedSequence).toBe(7);
+    expect(readUpdateStateFile(file, "1.0.0").rolledBackVersions["0.9.8"]?.fromVersion).toBe("0.9.7");
+    // Backward-compatible writeUpdateSettings preserves v2 metadata.
+    writeUpdateSettings(file, { enabled: true, channel: "latest" });
+    const afterCompatWrite = readUpdateStateFile(file, "1.0.0");
+    expect(afterCompatWrite.enabled).toBe(true);
+    expect(afterCompatWrite.lastFeedSequence).toBe(7);
+    expect(afterCompatWrite.rolledBackVersions["0.9.8"]?.reason).toBe("disk_full");
+  });
+
+  it("enables macOS .zip alongside .dmg for Developer ID signed builds and checks canSelfUpdate accurately", () => {
+    const signedWithUpdates = builderConfig({
+      app: "photos",
+      productName: "Minnex Photos",
+      files: ["main.mjs"],
+      macIdentity: "Developer ID Application: Minnex (TEAM123456)",
+      updates: { url: "https://minnex.app/updates/photos" },
+    }) as Record<string, any>;
+    expect(signedWithUpdates.mac.target).toEqual([
+      { target: "dmg", arch: ["arm64", "x64"] },
+      { target: "zip", arch: ["arm64", "x64"] },
+    ]);
+
+    expect(updateFileName("1.0.0", "darwin", "arm64", { macZip: true })).toBe("latest-mac.yml");
+    expect(updateFileName("1.0.0-rc.1", "darwin", "arm64", { macZip: true })).toBe("rc-mac.yml");
+    const macReleaseDir = scratch();
+    const zipBytes = Buffer.from("PK mac zip payload");
+    const sha512 = digest512(zipBytes);
+    writeFileSync(path.join(macReleaseDir, "Minnex.Photos-1.0.0-macos-arm64.zip"), zipBytes);
+    writeFileSync(path.join(macReleaseDir, "Minnex.Photos-1.0.0-macos-arm64.zip.blockmap"), "bm");
+    writeFileSync(
+      path.join(macReleaseDir, "latest-mac.yml"),
+      `version: 1.0.0\nfiles:\n  - url: Minnex.Photos-1.0.0-macos-arm64.zip\n    sha512: ${sha512}\n    size: ${zipBytes.length}\n`,
+    );
+    expect(checkUpdateFiles(macReleaseDir, "1.0.0", "darwin", "arm64", { macZip: true })).toEqual([
+      "latest-mac.yml",
+      "Minnex.Photos-1.0.0-macos-arm64.zip.blockmap",
+    ]);
+
+    const writableDir = scratch();
+    const appPath = path.join(writableDir, "Minnex Photos.app");
+    expect(canSelfUpdate({ packaged: true, platform: "darwin", env: {}, macSigned: true, bundlePath: appPath })).toEqual({
+      supported: true,
+      installKind: "mac-zip",
+    });
+    expect(canSelfUpdate({ packaged: true, platform: "darwin", env: {}, macSigned: true, bundlePath: "/Volumes/Minnex Photos/Minnex Photos.app" })).toMatchObject({
+      supported: false,
+      installKind: "dmg-readonly",
+    });
+    expect(canSelfUpdate({ packaged: true, platform: "darwin", env: {}, macSigned: true, bundlePath: "/private/var/folders/xx/AppTranslocation/ABC/d/Minnex Photos.app" })).toMatchObject({
+      supported: false,
+      installKind: "dmg-readonly",
+    });
+    expect(canSelfUpdate({ packaged: true, platform: "darwin", env: {}, macSigned: true, bundlePath: appPath, bundleWritable: false }).supported).toBe(false);
+    expect(canSelfUpdate({ packaged: true, platform: "win32", env: {}, offlineOnly: true }).supported).toBe(false);
+  });
+
+  it("verifies downloaded artifact SHA-256/SHA-512 against signed feed and deletes tampered files", () => {
+    const dir = scratch();
+    const payload = Buffer.from("verified installer payload");
+    const file = path.join(dir, "update.zip");
+    writeFileSync(file, payload);
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const sha512 = digest512(payload);
+
+    expect(verifyDownloadedArtifact(file, { sha256, sha512, sizeBytes: payload.length })).toEqual({ ok: true });
+    expect(existsSync(file)).toBe(true);
+
+    // Tampered digest deletes file immediately.
+    const bad = verifyDownloadedArtifact(file, { sha256: "0".repeat(64), sha512, sizeBytes: payload.length });
+    expect(bad.ok).toBe(false);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("resolves effective urgency across skipped versions, inactive scopes, sticky migrations, rollbacks, OS packages, and host alignment", () => {
+    const r096 = sampleRelease({ version: "0.9.6", category: "recommended", platforms: ["win-x64"] });
+    const r097 = sampleRelease({
+      version: "0.9.7",
+      category: "migration",
+      migration: {
+        fromSchemaVersions: { "photos.sqlite": 13 },
+        toSchemaVersions: { "photos.sqlite": 14 },
+        estimatedDurationSeconds: 15,
+        description: "Updates the catalog schema after creating an automatic backup.",
+        downgradeSupported: false,
+      },
+    });
+    const r098 = sampleRelease({
+      version: "0.9.8",
+      category: "security",
+      security: { scope: "network", advisoryId: "MINNEX-SA-2027-001", pauseSurfaceUntilUpdated: true },
+      minCompatibleHostVersion: "0.9.8",
+    });
+
+    const feed = sampleFeed([r098, r097, r096], "0.9.8");
+
+    // 1. Skipped migration + active-scope security -> security urgency WITH sticky migration safety!
+    const sticky = resolveEffectiveUpdatePlan(feed, {
+      installedVersion: "0.9.5",
+      channel: "latest",
+      target: "osx-arm64",
+      installKind: "mac-zip",
+      capabilities: { networkGatewayEnabled: true },
+    });
+    expect(sticky.action).toBe("update_available");
+    if (sticky.action === "update_available") {
+      expect(sticky.effectiveCategory).toBe("security");
+      expect(sticky.requiresMigrationSnapshot).toBe(true);
+      expect(sticky.requiresPrevBinaryRetention).toBe(true);
+      expect(sticky.autoInstallOnAppQuit).toBe(false);
+      expect(sticky.requireUserConfirmBeforeInstall).toBe(true);
+      expect(sticky.pauseSurfaces).toEqual(["network"]);
+      expect(sticky.migrationMeta?.toSchemaVersions).toEqual({ "photos.sqlite": 14 });
+      expect(sticky.artifact?.filename).toBe("Minnex.Photos-0.9.8-macos-arm64.zip");
+    }
+
+    // 2. Inactive security scope downgrades security -> recommended (when no migration in range).
+    const inactiveSec = resolveEffectiveUpdatePlan(feed, {
+      installedVersion: "0.9.7",
+      channel: "latest",
+      target: "osx-arm64",
+      installKind: "mac-zip",
+      capabilities: { networkGatewayEnabled: false, onlineEnabled: false },
+    });
+    expect(inactiveSec).toMatchObject({
+      action: "update_available",
+      effectiveCategory: "recommended",
+      pauseSurfaces: [],
+      requiresMigrationSnapshot: false,
+      autoInstallOnAppQuit: true,
+    });
+
+    // 3. Platform filtering: win-x64-only recommended release is silent on osx-arm64.
+    const winOnlyFeed = sampleFeed([r096], "0.9.6");
+    const macOnWinOnly = resolveEffectiveUpdatePlan(winOnlyFeed, {
+      installedVersion: "0.9.5",
+      channel: "latest",
+      target: "osx-arm64",
+      installKind: "mac-zip",
+    });
+    expect(macOnWinOnly).toMatchObject({ action: "update_available", effectiveCategory: "silent", autoInstallOnAppQuit: false });
+
+    // 4. Rolled-back version suppression and un-suppression on newer release > max(rolledBackVersions).
+    const suppressed = resolveEffectiveUpdatePlan(feed, {
+      installedVersion: "0.9.5",
+      channel: "latest",
+      target: "osx-arm64",
+      installKind: "mac-zip",
+      rolledBackVersions: {
+        "0.9.8": { fromVersion: "0.9.5", rolledBackAt: "2027-01-16T00:00:00Z", reason: "migration_failed" },
+      },
+    });
+    expect(suppressed).toMatchObject({ action: "suppressed_rolled_back", rolledBackVersion: "0.9.8" });
+
+    const r099 = sampleRelease({ version: "0.9.9", category: "recommended" });
+    const newerFeed = sampleFeed([r099, r098, r097], "0.9.9");
+    const unsuppressed = resolveEffectiveUpdatePlan(newerFeed, {
+      installedVersion: "0.9.5",
+      channel: "latest",
+      target: "osx-arm64",
+      installKind: "mac-zip",
+      rolledBackVersions: {
+        "0.9.8": { fromVersion: "0.9.5", rolledBackAt: "2027-01-16T00:00:00Z", reason: "migration_failed" },
+      },
+    });
+    expect(unsuppressed.action).toBe("update_available");
+
+    // 5. Thin-client remote host deferral when client update requires newer host.
+    const deferred = resolveEffectiveUpdatePlan(feed, {
+      installedVersion: "0.9.7",
+      channel: "latest",
+      target: "osx-arm64",
+      installKind: "mac-zip",
+      remoteHost: { friendlyName: "Studio Mac", version: "0.9.7", wireProtocolVersion: 2 },
+    });
+    expect(deferred).toMatchObject({
+      action: "deferred_for_host",
+      hostName: "Studio Mac",
+      hostVersion: "0.9.7",
+      targetVersion: "0.9.8",
+    });
+
+    // 6. OS package manager installs (deb/rpm/pacman) upgrade to manual with exact copyable command.
+    const debPlan = resolveEffectiveUpdatePlan(feed, {
+      installedVersion: "0.9.7",
+      channel: "latest",
+      target: "linux-x64",
+      installKind: "deb",
+    });
+    expect(debPlan).toMatchObject({
+      action: "update_available",
+      effectiveCategory: "manual",
+      manualCommand: "sudo apt update && sudo apt install --only-upgrade minnex-photos",
+    });
+
+    // 7. manualInstallBelowVersion upgrades to manual.
+    const manualFeed = sampleFeed(
+      [
+        sampleRelease({
+          version: "1.0.0",
+          category: "manual",
+          manualInstallBelowVersion: "1.0.0",
+          manualReason: "Electron runtime upgrade requires running the new installer.",
+        }),
+      ],
+      "1.0.0",
+    );
+    const manualPlan = resolveEffectiveUpdatePlan(manualFeed, {
+      installedVersion: "0.9.8",
+      channel: "latest",
+      target: "win-x64",
+      installKind: "nsis",
+    });
+    expect(manualPlan).toMatchObject({
+      action: "update_available",
+      effectiveCategory: "manual",
+      manualReason: "Electron runtime upgrade requires running the new installer.",
+      autoInstallOnAppQuit: false,
+    });
   });
 });

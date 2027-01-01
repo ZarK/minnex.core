@@ -6,6 +6,7 @@ import type { TLSSocket } from "node:tls";
 import { isRemoteToken, type AsyncSafeStorage } from "./cookie.js";
 import { RECONNECT_RETRY_MS, type ReconnectInfo } from "./pages.js";
 import { parseRemoteGatewayUrl } from "./ready-line.js";
+import { compareSemver, isValidSemver, type ReleaseManifest } from "./update-schemas.js";
 
 export const REMOTE_CONNECTION_FORMAT = "minnex.remote-connection/1";
 export const DEFAULT_REMOTE_TIMEOUT_MS = 5_000;
@@ -61,12 +62,110 @@ export type RemoteProbeResult =
       version: string;
       negotiatedProtocol: string;
       certFingerprintSha256: string;
+      wireProtocolVersion?: number;
+      minClientVersion?: string | null;
+      maxClientVersion?: string | null;
+      tlsKeyExchangeGroup?: string;
+      postQuantumTlsActive?: boolean;
     }
   | {
       ok: false;
       reasonCode: RemoteProbeFailureCode;
       reason: string;
     };
+
+export interface RemoteHostCompatibility {
+  friendlyName: string;
+  version: string;
+  wireProtocolVersion?: number;
+  minClientVersion?: string | null;
+  maxClientVersion?: string | null;
+}
+
+export type HostVersionAlignmentResult =
+  | { aligned: true; direction: "aligned"; action: "proceed" }
+  | {
+      aligned: false;
+      direction: "client_ahead_of_host";
+      action: "defer_client_update";
+      hostName: string;
+      hostVersion: string;
+      targetVersion: string;
+      message: string;
+    }
+  | {
+      aligned: false;
+      direction: "host_ahead_of_client";
+      action: "prompt_client_update";
+      hostName: string;
+      hostVersion: string;
+      localVersion: string;
+      minClientVersion?: string;
+      message: string;
+    };
+
+/**
+ * Checks version and wire-protocol alignment between a thin remote client and its paired host (Spec §2.6):
+ * - Prevents a thin client from updating ahead of an incompatible host (`client_ahead_of_host`).
+ * - Prompts the thin client to update when the paired host moves ahead (`host_ahead_of_client`).
+ */
+export function checkHostVersionAlignment(input: {
+  localVersion: string;
+  localWireProtocolVersion?: number;
+  targetRelease?: Pick<ReleaseManifest, "version" | "wireProtocolVersion" | "minCompatibleHostVersion" | "maxCompatibleHostVersion"> | null;
+  host: RemoteHostCompatibility;
+}): HostVersionAlignmentResult {
+  const { host, localVersion, localWireProtocolVersion, targetRelease } = input;
+
+  // 1. Host-ahead check: paired host requires a newer client version or newer wire protocol.
+  if (
+    (host.minClientVersion && isValidSemver(host.minClientVersion) && isValidSemver(localVersion) && compareSemver(localVersion, host.minClientVersion) < 0) ||
+    (host.wireProtocolVersion !== undefined && localWireProtocolVersion !== undefined && host.wireProtocolVersion > localWireProtocolVersion)
+  ) {
+    return {
+      aligned: false,
+      direction: "host_ahead_of_client",
+      action: "prompt_client_update",
+      hostName: host.friendlyName,
+      hostVersion: host.version,
+      localVersion,
+      ...(host.minClientVersion ? { minClientVersion: host.minClientVersion } : {}),
+      message: `'${host.friendlyName}' is running version ${host.version} and requires updating this app.`,
+    };
+  }
+
+  // 2. Client-ahead deferral check: target release would break compatibility with the paired host.
+  if (targetRelease) {
+    const hostTooOldByVersion =
+      targetRelease.minCompatibleHostVersion != null &&
+      isValidSemver(targetRelease.minCompatibleHostVersion) &&
+      isValidSemver(host.version) &&
+      compareSemver(host.version, targetRelease.minCompatibleHostVersion) < 0;
+    const hostTooOldByWire =
+      host.wireProtocolVersion !== undefined && targetRelease.wireProtocolVersion > host.wireProtocolVersion;
+    if (hostTooOldByVersion || hostTooOldByWire) {
+      return {
+        aligned: false,
+        direction: "client_ahead_of_host",
+        action: "defer_client_update",
+        hostName: host.friendlyName,
+        hostVersion: host.version,
+        targetVersion: targetRelease.version,
+        message: `Update ${targetRelease.version} requires updating '${host.friendlyName}' first (currently ${host.version}).`,
+      };
+    }
+  }
+
+  return { aligned: true, direction: "aligned", action: "proceed" };
+}
+
+/** Extracts the negotiated TLS 1.3 key-exchange group (e.g. X25519MLKEM768 or X25519) from a TLSSocket. */
+export function inspectTlsKeyExchangeGroup(tlsSocket: TLSSocket): { tlsKeyExchangeGroup: string; postQuantumTlsActive: boolean } {
+  const eph = tlsSocket.getEphemeralKeyInfo?.() as { name?: string; type?: string } | null | undefined;
+  const group = (eph && typeof eph.name === "string" && eph.name) || (eph && typeof eph.type === "string" && eph.type) || "unknown";
+  const postQuantumTlsActive = /mlkem|kyber/i.test(group);
+  return { tlsKeyExchangeGroup: group, postQuantumTlsActive };
+}
 
 /** Normalizes a SHA-256 certificate fingerprint (with optional colons/spaces) to 64 lowercase hex chars. */
 export function normalizeCertPin(fingerprint: string): string {
@@ -263,6 +362,8 @@ export interface ProbeRemoteOptions {
   timeoutMs?: number;
   /** Optional bearer token to include if needed; /health requires no auth per contracts/surfaces.md. */
   bearerToken?: string;
+  /** When true, attaches negotiated TLS 1.3 key-exchange group details (`tlsKeyExchangeGroup`, `postQuantumTlsActive`). */
+  includeTlsDetails?: boolean;
 }
 
 function classifyTlsError(error: NodeJS.ErrnoException): { reasonCode: RemoteProbeFailureCode; reason: string } {
@@ -374,9 +475,16 @@ export async function probeRemoteGateway(
             finish({ ok: false, reasonCode: "http_error", reason: `Remote gateway health check returned HTTP ${res.statusCode ?? "unknown"}.` });
             return;
           }
-          let body: { status?: unknown; app?: unknown; version?: unknown };
+          let body: {
+            status?: unknown;
+            app?: unknown;
+            version?: unknown;
+            wireProtocolVersion?: unknown;
+            minClientVersion?: unknown;
+            maxClientVersion?: unknown;
+          };
           try {
-            body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { status?: unknown; app?: unknown; version?: unknown };
+            body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as typeof body;
           } catch {
             finish({ ok: false, reasonCode: "http_error", reason: "Remote gateway /health did not return valid JSON." });
             return;
@@ -389,12 +497,23 @@ export async function probeRemoteGateway(
             });
             return;
           }
+          const tlsDetails = options.includeTlsDetails ? inspectTlsKeyExchangeGroup(tlsSocket) : null;
           finish({
             ok: true,
             app: body.app,
             version: body.version,
             negotiatedProtocol,
             certFingerprintSha256,
+            ...(typeof body.wireProtocolVersion === "number" && Number.isInteger(body.wireProtocolVersion)
+              ? { wireProtocolVersion: body.wireProtocolVersion }
+              : {}),
+            ...(typeof body.minClientVersion === "string" || body.minClientVersion === null
+              ? { minClientVersion: body.minClientVersion }
+              : {}),
+            ...(typeof body.maxClientVersion === "string" || body.maxClientVersion === null
+              ? { maxClientVersion: body.maxClientVersion }
+              : {}),
+            ...(tlsDetails ? tlsDetails : {}),
           });
         });
       },

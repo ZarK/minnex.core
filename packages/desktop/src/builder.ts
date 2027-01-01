@@ -155,6 +155,11 @@ export interface BuilderOptions {
    * the whole bundle, which an unsigned build needs on Apple silicon.
    */
   macIdentity?: string;
+  /**
+   * Emit macOS `.zip` + `.zip.blockmap` + `latest-mac.yml` alongside `.dmg` for differential self-updates.
+   * Enabled automatically when both `updates` and a Developer ID `macIdentity` (`!== "-"`) are configured.
+   */
+  macZip?: boolean;
 }
 
 const APP = /^[a-z][a-z0-9]*$/;
@@ -642,6 +647,14 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
     options.linuxPackageCategory
     ?? (linuxCategory.toLowerCase() === "utility" ? "utils" : linuxCategory.toLowerCase());
 
+  const emitMacZip =
+    options.macZip === true ||
+    (options.macZip !== false && publishConfig !== null && options.macIdentity !== undefined && options.macIdentity !== "-");
+  const macTargets: Array<{ target: "dmg" | "zip"; arch: BuildArch[] }> = [{ target: "dmg", arch: macArches }];
+  if (emitMacZip) {
+    macTargets.push({ target: "zip", arch: macArches });
+  }
+
   const productName = paths.macExecutable;
   const config: Record<string, unknown> = {
     appId: `app.minnex.${options.app}`,
@@ -715,7 +728,7 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
       entitlements: macEntitlements(options.macIdentity),
       entitlementsInherit: macEntitlements(options.macIdentity),
       artifactName: `${base}-\${version}-macos-\${arch}.\${ext}`,
-      target: [{ target: "dmg", arch: macArches }],
+      target: macTargets,
       ...shims("darwin"),
     },
     dmg: {

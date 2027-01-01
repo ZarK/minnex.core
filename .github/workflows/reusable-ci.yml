@@ -82,6 +82,10 @@ on:
         description: Commands that use the Linux Secret Service, run in a D-Bus session with an unlocked gnome-keyring
         type: string
         default: ""
+      dep-check:
+        description: Run minnex-desktop dep-check (supply-chain-guard v2.0.1) in the checks job
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -163,6 +167,18 @@ jobs:
           LICENSE_ID: ${{ inputs.license }}
           PENDING: ${{ inputs.license-pending }}
         run: node "$MINNEX_CORE/packages/licenses/dist/bin.js" own --repo . --expect "$LICENSE_ID" --pending "$PENDING"
+      - name: Dependency governance check (minnex-desktop dep-check)
+        if: inputs.dep-check == true
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ] && [ -n "$BASE" ]; then
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" dep-check --repo . --base-ref "$BASE"
+          else
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" dep-check --repo .
+          fi
 
   test:
     name: Build and test (${{ inputs.stack }}${{ (inputs.stack == 'pnpm' || inputs.stack == 'npm') && format(', Node {0}', matrix.node) || '' }}, ${{ matrix.os }})
