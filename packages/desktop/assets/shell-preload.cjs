@@ -17,6 +17,14 @@ if (location.protocol === "minnex-shell:") {
       tryAgain: () => ipcRenderer.invoke("minnex-shell:try-again"),
       chooseDataFolder: () => ipcRenderer.invoke("minnex-shell:choose-data-folder"),
       resetDataFolder: () => ipcRenderer.invoke("minnex-shell:reset-data-folder"),
+      onStartupStatus: (listener) => {
+        if (typeof listener !== "function") return () => {};
+        const handler = (_event, text) => {
+          if (typeof text === "string") listener(text);
+        };
+        ipcRenderer.on("minnex-shell:startup-status", handler);
+        return () => ipcRenderer.removeListener("minnex-shell:startup-status", handler);
+      },
     }),
   );
 } else if (location.protocol === "http:" && location.hostname === "127.0.0.1") {

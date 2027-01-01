@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP_FOLDERS, type AppId } from "@tjalve/minnex-storage";
 import { cliShimName } from "./cli-shim.js";
@@ -301,14 +303,151 @@ export function installPaths(
 /** Returns the per-app NSIS include script defining the zero-space install folder. */
 export function nsisInstallerScript(options: Pick<BuilderOptions, "app" | "installFolder">): string {
   const folder = appFolderName(options);
-  const template = readFileSync(desktopAsset(SERVICES_NSIS_INCLUDE), "utf8");
+  const template = readFileSync(desktopAsset(SERVICES_NSIS_INCLUDE), "utf8").replaceAll("\r\n", "\n");
   const header = ["!define", "MINNEX_INSTALL_FOLDER", `"${folder}"`].join(" ");
   return `${header}\n\n${template}`;
+}
+
+/**
+ * Resolves `app-builder-lib/templates/nsis` from a project that depends on `electron-builder`
+ * (works under strict pnpm isolation where `app-builder-lib` is not hoisted into the project's
+ * own `node_modules`).
+ */
+export function resolveAppBuilderNsisDir(projectDir: string): string {
+  const projectRequire = createRequire(path.resolve(projectDir, "package.json"));
+  let appBuilderPkg: string;
+  try {
+    const electronBuilderPkg = projectRequire.resolve("electron-builder/package.json");
+    appBuilderPkg = createRequire(electronBuilderPkg).resolve("app-builder-lib/package.json");
+  } catch {
+    appBuilderPkg = projectRequire.resolve("app-builder-lib/package.json");
+  }
+  return path.join(path.dirname(appBuilderPkg), "templates", "nsis");
+}
+
+const NSIS_EXTRACT_USING_7ZA_BLOCK = /^!macro\s+extractUsing7za\s+FILE\r?\n[\s\S]*?^!macroend\r?$/m;
+
+const NSIS_DIRECT_EXTRACT_USING_7ZA = [
+  "!macro extractUsing7za FILE",
+  "  !define _MINNEX_EXTRACT_UID ${__LINE__}",
+  "  ; Direct single-pass extraction into $OUTDIR ($INSTDIR): eliminates temporary-folder",
+  "  ; double writes and double Windows Defender scans while streaming live extraction",
+  "  ; percentages into the installer banner.",
+  "  StrCpy $R1 0",
+  '  ${If} ${FileExists} "$OUTDIR\\${APP_EXECUTABLE_FILENAME}"',
+  "    LoopCheckTargetLock_${_MINNEX_EXTRACT_UID}:",
+  "      IntOp $R1 $R1 + 1",
+  "      ClearErrors",
+  '      Delete "$OUTDIR\\${APP_EXECUTABLE_FILENAME}"',
+  "      IfErrors 0 TargetUnlocked_${_MINNEX_EXTRACT_UID}",
+  "      ${If} $R1 < 5",
+  "        Sleep 1000",
+  "        Goto LoopCheckTargetLock_${_MINNEX_EXTRACT_UID}",
+  "      ${Else}",
+  '        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDRETRY IDRETRY LoopCheckTargetLock_${_MINNEX_EXTRACT_UID}',
+  "        Quit",
+  "      ${EndIf}",
+  "    TargetUnlocked_${_MINNEX_EXTRACT_UID}:",
+  "  ${EndIf}",
+  "",
+  "  !ifmacrodef minnexSetBannerText",
+  '    !insertmacro minnexSetBannerText "Installing ${PRODUCT_NAME}..."',
+  "  !endif",
+  "  ClearErrors",
+  "  !ifdef MINNEX_FAST_EXTRACT",
+  '    StrCpy $minnexExtractLastPct "-1"',
+  "    ${If} ${Silent}",
+  '      Nsis7z::Extract "${FILE}"',
+  "    ${Else}",
+  "      GetFunctionAddress $R8 minnexExtractProgressCallback",
+  '      Nsis7z::ExtractWithCallback "${FILE}" $R8',
+  "    ${EndIf}",
+  "  !else",
+  '    Nsis7z::Extract "${FILE}"',
+  "  !endif",
+  "  IfErrors ExtractFailed_${_MINNEX_EXTRACT_UID} 0",
+  '  ${If} ${FileExists} "$OUTDIR\\${APP_EXECUTABLE_FILENAME}"',
+  "    Goto DoneExtract7za_${_MINNEX_EXTRACT_UID}",
+  "  ${EndIf}",
+  "",
+  "  ExtractFailed_${_MINNEX_EXTRACT_UID}:",
+  '    MessageBox MB_OK|MB_ICONEXCLAMATION "$(decompressionFailed)" /SD IDOK',
+  "    SetErrorLevel 2",
+  "    Quit",
+  "",
+  "  DoneExtract7za_${_MINNEX_EXTRACT_UID}:",
+  "  !ifmacrodef minnexSetBannerText",
+  '    !insertmacro minnexSetBannerText "Finishing ${PRODUCT_NAME} installation..."',
+  "  !endif",
+  "  !undef _MINNEX_EXTRACT_UID",
+  "!macroend",
+].join("\n");
+
+/**
+ * Rewrites app-builder-lib's `extractAppPackage.nsh` so `extractUsing7za` unpacks directly into
+ * `$OUTDIR` (`$INSTDIR`) in one pass with live extraction progress instead of extracting to
+ * `$PLUGINSDIR\7z-out` and running `CopyFiles /SILENT`.
+ */
+export function rewriteNsisExtractAppPackage(template: string): string {
+  if (!NSIS_EXTRACT_USING_7ZA_BLOCK.test(template)) {
+    throw new Error("Could not locate `!macro extractUsing7za FILE` in app-builder-lib extractAppPackage.nsh.");
+  }
+  return template.replace(NSIS_EXTRACT_USING_7ZA_BLOCK, () => NSIS_DIRECT_EXTRACT_USING_7ZA);
+}
+
+/**
+ * Stages a minimal NSIS include override directory containing app-builder-lib's verbatim
+ * `include/installer.nsh` and the fast direct-extraction `extractAppPackage.nsh`.
+ */
+export function prepareNsisFastExtractOverride(
+  appBuilderNsisIncludeDir: string,
+  outDir: string,
+): { dir: string; installerPath: string; extractPath: string } {
+  const srcInstaller = path.join(appBuilderNsisIncludeDir, "installer.nsh");
+  const srcExtract = path.join(appBuilderNsisIncludeDir, "extractAppPackage.nsh");
+  const installerText = readFileSync(srcInstaller, "utf8");
+  if (!installerText.includes('!include "extractAppPackage.nsh"')) {
+    throw new Error(`Expected ${srcInstaller} to include "extractAppPackage.nsh".`);
+  }
+  const rewrittenExtract = rewriteNsisExtractAppPackage(readFileSync(srcExtract, "utf8"));
+  mkdirSync(outDir, { recursive: true });
+  const installerPath = path.join(outDir, "installer.nsh");
+  const extractPath = path.join(outDir, "extractAppPackage.nsh");
+  copyFileSync(srcInstaller, installerPath);
+  writeFileSync(extractPath, rewrittenExtract, "utf8");
+  return { dir: outDir, installerPath, extractPath };
+}
+
+/**
+ * Injects `-DMINNEX_FAST_EXTRACT` and `-X!addincludedir "<overrideDir>"` into electron-builder's
+ * NSIS `effectiveOptionComputed([defines, commands])` payload so `installSection.nsh` resolves our
+ * direct-extraction override ahead of app-builder-lib's default `templates/nsis/include`.
+ */
+export function applyNsisFastExtractOptions(
+  defines: Record<string, unknown>,
+  commands: Record<string, unknown>,
+  overrideDir: string,
+): void {
+  if (/[\r\n"\0]/.test(overrideDir)) {
+    throw new Error(`Invalid NSIS override directory path: ${overrideDir}`);
+  }
+  const escapedDir = overrideDir.replaceAll("$", () => "$$");
+  const quoted = `"${escapedDir}"`;
+  defines.MINNEX_FAST_EXTRACT = null;
+  const existing = commands["!addincludedir"];
+  if (existing === undefined) {
+    commands["!addincludedir"] = quoted;
+  } else if (Array.isArray(existing)) {
+    if (!existing.includes(quoted)) existing.unshift(quoted);
+  } else if (existing !== quoted) {
+    commands["!addincludedir"] = [quoted, existing];
+  }
 }
 
 function renderLinuxAsset(assetName: string, options: Pick<BuilderOptions, "app" | "linuxExecutableName">): string {
   const paths = installPaths(options);
   return readFileSync(desktopAsset(assetName), "utf8")
+    .replaceAll("\r\n", "\n")
     .replaceAll("@@INSTALL_DIR@@", paths.linuxInstallDir)
     .replaceAll("@@EXECUTABLE@@", paths.linuxExecutable)
     .replaceAll("@@SYMLINK@@", paths.linuxSymlink);
@@ -541,10 +680,10 @@ export function builderConfig(options: BuilderOptions): Record<string, unknown> 
       ...shims("win32"),
     },
     nsis: {
-      oneClick: false,
+      oneClick: true,
       perMachine: false,
       allowElevation: false,
-      allowToChangeInstallationDirectory: true,
+      runAfterFinish: true,
       // The user's data is in ~/Minnex/<App> and the OS folders, never in the program folder; the uninstaller leaves it.
       deleteAppDataOnUninstall: false,
       createDesktopShortcut: true,

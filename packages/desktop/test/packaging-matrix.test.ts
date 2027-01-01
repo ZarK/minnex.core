@@ -16,6 +16,7 @@ import {
   SERVICES_NSIS_INCLUDE,
   WAYLAND_OZONE_FLAG,
   appFolderName,
+  applyNsisFastExtractOptions,
   builderConfig,
   desktopAsset,
   executableName,
@@ -28,7 +29,10 @@ import {
   nsisInstallerScript,
   parseBuildArch,
   parseDesktopTarget,
+  prepareNsisFastExtractOverride,
+  resolveAppBuilderNsisDir,
   rewriteLinuxFpmOptions,
+  rewriteNsisExtractAppPackage,
 } from "../src/builder.js";
 import { cliShimName, unixCliShim, windowsCliLauncherSource } from "../src/cli-shim.js";
 import { electronExecutablePath } from "../src/fetch-electron.js";
@@ -195,11 +199,14 @@ describe("zero-space installation paths", () => {
     }
   });
 
-  it("generates per-user NSIS script with zero-space default install folder, wizard hooks, and conditional services hooks", () => {
+  it("generates streamlined 1-step per-user NSIS config and script with zero-space default folder, live progress, and uninstall-only services hook", () => {
     const script = nsisInstallerScript({ app: "photos" });
     expect(script).toContain('!define MINNEX_INSTALL_FOLDER "Photos"');
+    expect(script).toContain("!macro minnexSetBannerText TEXT");
     expect(script).toContain("!macro minnexApplyDefaultInstDir");
     expect(script).toContain('StrCpy $INSTDIR "$LOCALAPPDATA\\Minnex\\Programs\\${MINNEX_INSTALL_FOLDER}"');
+    expect(script).toContain("!macro customHeader");
+    expect(script).toContain("Function minnexExtractProgressCallback");
     expect(script).toContain("!macro customInit");
     expect(script).toContain("!macro customInstallMode");
     expect(script).toContain("Function minnexInstFilesPre");
@@ -207,16 +214,24 @@ describe("zero-space installation paths", () => {
     expect(script).toContain("!macro customUnInstallCheck");
     expect(script).toContain("!insertmacro GetDParameter $R0");
     expect(script).toContain('${if} ${FileExists} "$INSTDIR\\resources\\services\\services.json"');
+    // Freeze #2 eliminated: installer never runs a blocking headless Electron boot during install,
+    // while uninstallation still runs --minnex-services=uninstall when not updating.
+    expect(script).not.toContain("--minnex-services=install");
+    expect(script).toContain("--minnex-services=uninstall");
 
     const config = builderConfig({ app: "photos", productName: "Minnex Photos", files: ["main.mjs"] }) as Record<string, any>;
     expect(config.nsis).toMatchObject({
-      oneClick: false,
+      oneClick: true,
       perMachine: false,
       allowElevation: false,
-      allowToChangeInstallationDirectory: true,
+      runAfterFinish: true,
+      deleteAppDataOnUninstall: false,
+      createDesktopShortcut: true,
+      createStartMenuShortcut: true,
       shortcutName: "Minnex Photos",
       include: desktopAsset(SERVICES_NSIS_INCLUDE),
     });
+    expect(config.nsis.allowToChangeInstallationDirectory).toBeUndefined();
     expect(config.mac).toMatchObject({
       executableName: "Minnex Photos",
       extendInfo: { CFBundleDisplayName: "Minnex Photos" },
@@ -231,31 +246,98 @@ describe("zero-space installation paths", () => {
     expect(homeConfig.linux.extraResources).toEqual([{ from: "build/cli-shims/linux", to: "bin", filter: ["minnex"] }]);
   });
 
-  it("aligns NSIS wizard hooks with electron-builder templates, preserves error-level 2 on real uninstall failure, and rejects invalid install folders", () => {
+  it("rewrites app-builder-lib extractAppPackage.nsh to single-pass direct extraction with live progress and injects fast-extract options", () => {
+    const nsisIncludeDir = path.join(resolveAppBuilderNsisDir(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello")), "include");
+    const rawExtract = readFileSync(path.join(nsisIncludeDir, "extractAppPackage.nsh"), "utf8");
+    expect(rawExtract).toContain("$PLUGINSDIR\\7z-out");
+    expect(rawExtract).toContain("CopyFiles /SILENT");
+
+    const rewritten = rewriteNsisExtractAppPackage(rawExtract);
+    assertBalancedNsisBlocks(rewritten);
+    expect(rewritten).not.toContain("$PLUGINSDIR\\7z-out");
+    expect(rewritten).not.toContain("CopyFiles /SILENT");
+    expect(rewritten).toContain("!macro extractEmbeddedAppPackage");
+    expect(rewritten).toContain("!macro extractUsing7za FILE");
+    expect(rewritten).toContain('Nsis7z::ExtractWithCallback "${FILE}" $R8');
+    expect(rewritten).toContain('Nsis7z::Extract "${FILE}"');
+    expect(rewritten).toContain('${If} ${FileExists} "$OUTDIR\\${APP_EXECUTABLE_FILENAME}"');
+    expect(rewritten).toContain("$(decompressionFailed)");
+
+    // Negative: missing macro fails loudly instead of emitting a broken template.
+    expect(() => rewriteNsisExtractAppPackage("!macro somethingElse\n!macroend\n")).toThrow(/extractUsing7za/);
+
+    // Staging override dir copies installer.nsh verbatim and writes rewritten extractAppPackage.nsh.
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "minnex-nsis-override-"));
+    try {
+      const staged = prepareNsisFastExtractOverride(nsisIncludeDir, path.join(tmpDir, "nsis-override"));
+      expect(readFileSync(staged.installerPath, "utf8")).toBe(readFileSync(path.join(nsisIncludeDir, "installer.nsh"), "utf8"));
+      expect(readFileSync(staged.extractPath, "utf8")).toBe(rewritten);
+
+      const defines: Record<string, unknown> = { APP_FILENAME: "MinnexPhotos" };
+      const commands: Record<string, unknown> = { OutFile: '"out.exe"' };
+      applyNsisFastExtractOptions(defines, commands, staged.dir);
+      expect(defines.MINNEX_FAST_EXTRACT).toBeNull();
+      expect(commands["!addincludedir"]).toBe(`"${staged.dir.replaceAll("$", () => "$$")}"`);
+
+      // Escapes bare $ and prepends ahead of existing !addincludedir entries; rejects unsafe paths.
+      const defines2: Record<string, unknown> = {};
+      const commands2: Record<string, unknown> = { "!addincludedir": '"C:\\existing"' };
+      applyNsisFastExtractOptions(defines2, commands2, "C:\\build$dir\\override");
+      expect(commands2["!addincludedir"]).toEqual(['"C:\\build$$dir\\override"', '"C:\\existing"']);
+      expect(() => applyNsisFastExtractOptions({}, {}, 'C:\\bad"path')).toThrow(/Invalid NSIS override/);
+      expect(() => applyNsisFastExtractOptions({}, {}, "C:\\bad\npath")).toThrow(/Invalid NSIS override/);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aligns NSIS one-click and assisted hooks with electron-builder templates, preserves error-level 2 on real uninstall failure, and rejects invalid install folders", () => {
     const script = nsisInstallerScript({ app: "photos" });
+    expect(script).not.toContain("\r");
 
     // Strict stack-based check over every !macro, Function, preprocessor conditional, and LogicLib branch
     // (including ${AndIf}, ${AndIfNot}, ${ElseIf}, and ${Else}).
     assertBalancedNsisBlocks(script);
 
     // Verify exact hook integration points against installed app-builder-lib NSIS templates.
-    const req = createRequire(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello", "package.json"));
-    const appBuilderPkg = req.resolve("app-builder-lib/package.json");
-    const nsisTemplatesDir = path.join(path.dirname(appBuilderPkg), "templates", "nsis");
+    const nsisTemplatesDir = resolveAppBuilderNsisDir(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello"));
+    const installerNsi = readFileSync(path.join(nsisTemplatesDir, "installer.nsi"), "utf8");
+    const oneClick = readFileSync(path.join(nsisTemplatesDir, "oneClick.nsh"), "utf8");
+    const installSection = readFileSync(path.join(nsisTemplatesDir, "installSection.nsh"), "utf8");
+    const multiUser = readFileSync(path.join(nsisTemplatesDir, "multiUser.nsh"), "utf8");
     const multiUserUi = readFileSync(path.join(nsisTemplatesDir, "multiUserUi.nsh"), "utf8");
     const assistedInstaller = readFileSync(path.join(nsisTemplatesDir, "assistedInstaller.nsh"), "utf8");
     const installUtil = readFileSync(path.join(nsisTemplatesDir, "include", "installUtil.nsh"), "utf8");
 
+    expect(installerNsi).toContain("!insertmacro customHeader");
+    expect(installerNsi).toContain("!insertmacro customInit");
+    expect(oneClick).toContain("!insertmacro setInstallModePerUser");
+    expect(multiUser).toContain("Var PerUserInstallationFolder");
+    expect(multiUser).toContain("!macro GetDParameter");
+    expect(installSection).toContain("SpiderBanner::Show /MODERN");
+    expect(installSection).toContain("GetDlgItem $0 $0 1000");
+    expect(installSection).toContain("!insertmacro customInstall");
     expect(multiUserUi).toContain("!insertmacro customInstallMode");
     expect(assistedInstaller).toContain("Function instFilesPre");
     expect(assistedInstaller).toContain("!insertmacro customPageAfterChangeDir");
     expect(installUtil).toContain("!insertmacro customUnInstallCheck");
 
-    // customInstallMode must re-apply minnexApplyDefaultInstDir AFTER setInstallModePerUser and Abort PAGE_INSTALL_MODE
-    // in installer builds, while forcing current-user mode without installer-only macros in uninstaller builds.
+    // customHeader defines the 64-bit progress callback only when MINNEX_FAST_EXTRACT is set and not building uninstaller.
+    const headerBlock = script.slice(
+      script.indexOf("!macro customHeader"),
+      script.indexOf("!macroend", script.indexOf("!macro customHeader")) + "!macroend".length,
+    );
+    expect(headerBlock).toContain("!ifndef BUILD_UNINSTALLER");
+    expect(headerBlock).toContain("!ifdef MINNEX_FAST_EXTRACT");
+    expect(headerBlock).toContain("System::Int64Op $R8 * 100");
+    expect(headerBlock).toContain("System::Int64Op $R6 / $R9");
+
+    // customInstallMode must be skipped under ONE_CLICK and re-apply minnexApplyDefaultInstDir AFTER setInstallModePerUser
+    // in assisted installer builds, while forcing current-user mode without installer-only macros in uninstaller builds.
+    const installModeGuardStart = script.indexOf("!ifndef ONE_CLICK");
     const installModeBlock = script.slice(
-      script.indexOf("!macro customInstallMode"),
-      script.indexOf("!macroend", script.indexOf("!macro customInstallMode")) + "!macroend".length,
+      installModeGuardStart,
+      script.indexOf("!endif", script.indexOf("!macroend", script.indexOf("!macro customInstallMode"))) + "!endif".length,
     );
     const setPerUserIdx = installModeBlock.indexOf("!insertmacro setInstallModePerUser");
     const applyDefaultIdx = installModeBlock.indexOf("!insertmacro minnexApplyDefaultInstDir");
@@ -266,8 +348,7 @@ describe("zero-space installation paths", () => {
     expect(installModeBlock).toContain("!ifndef BUILD_UNINSTALLER");
     expect(installModeBlock).toContain('StrCpy $isForceCurrentInstall "1"');
 
-    // customPageAfterChangeDir must preserve both \<Folder> and \<Folder>\ without appending \<APP_FILENAME>,
-    // while keeping Call instFilesPre referenced for arbitrary parent directories (avoiding makensis -WX warnings).
+    // customPageAfterChangeDir must remain guarded by allowToChangeInstallationDirectory so ONE_CLICK stays clean.
     const afterChangeDirBlock = script.slice(
       script.indexOf("!macro customPageAfterChangeDir"),
       script.indexOf("!macroend", script.indexOf("!macro customPageAfterChangeDir")) + "!macroend".length,
@@ -278,6 +359,23 @@ describe("zero-space installation paths", () => {
     expect(afterChangeDirBlock).toContain("Call instFilesPre");
     expect(afterChangeDirBlock).toContain("!undef MUI_PAGE_CUSTOMFUNCTION_PRE");
     expect(afterChangeDirBlock).toContain("!define MUI_PAGE_CUSTOMFUNCTION_PRE minnexInstFilesPre");
+
+    // customInstall must update the banner text without blocking on headless Electron --minnex-services=install.
+    const customInstallBlock = script.slice(
+      script.indexOf("!macro customInstall\n"),
+      script.indexOf("!macroend", script.indexOf("!macro customInstall\n")) + "!macroend".length,
+    );
+    expect(customInstallBlock).toContain('!insertmacro minnexSetBannerText "Starting ${PRODUCT_NAME}..."');
+    expect(customInstallBlock).not.toContain("ExecWait");
+    expect(customInstallBlock).not.toContain("--minnex-services=install");
+
+    // customUnInstall must preserve --minnex-services=uninstall guarded by ${ifNot} ${isUpdated}.
+    const customUnInstallBlock = script.slice(
+      script.indexOf("!macro customUnInstall\n"),
+      script.indexOf("!macroend", script.indexOf("!macro customUnInstall\n")) + "!macroend".length,
+    );
+    expect(customUnInstallBlock).toContain("${ifNot} ${isUpdated}");
+    expect(customUnInstallBlock).toContain('ExecWait \'"$INSTDIR\\${APP_EXECUTABLE_FILENAME}" --minnex-services=uninstall\' $0');
 
     // customUnInstallCheck must tolerate a deleted old uninstaller on disk, capture IfErrors before ReadRegStr,
     // and fail loudly with error level 2 (no false-success coercion) when an existing uninstaller exits non-zero.
@@ -309,9 +407,7 @@ describe("zero-space installation paths", () => {
     () => {
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), "minnex-nsis-wx-"));
       try {
-        const req = createRequire(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello", "package.json"));
-        const appBuilderPkg = req.resolve("app-builder-lib/package.json");
-        const nsisIncludeDir = path.join(path.dirname(appBuilderPkg), "templates", "nsis", "include");
+        const nsisIncludeDir = path.join(resolveAppBuilderNsisDir(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello")), "include");
 
         const generatedInclude = path.join(tmpDir, "minnex-installer.nsh");
         writeFileSync(generatedInclude, nsisInstallerScript({ app: "photos" }), "utf8");
@@ -321,18 +417,21 @@ describe("zero-space installation paths", () => {
         const compiledUninstallerExe = path.join(tmpDir, "compile-uninstaller.exe");
 
         // Full compile harness exercising every macro and function in installer.nsh (and app-builder-lib's
-        // StrContains.nsh + GetInQuotes + instFilesPre) under makensis -WX for both installer and BUILD_UNINSTALLER.
+        // StrContains.nsh + GetInQuotes + instFilesPre) under makensis -WX for installer, ONE_CLICK, and BUILD_UNINSTALLER.
         const compileHarness = [
           "Unicode true",
           "RequestExecutionLevel user",
           `OutFile "${compiledInstallerExe}"`,
           '!include "LogicLib.nsh"',
           `!addincludedir "${nsisIncludeDir}"`,
+          '!define PRODUCT_NAME "Minnex Photos"',
           '!define APP_FILENAME "MinnexPhotos"',
           '!define APP_EXECUTABLE_FILENAME "MinnexPhotos.exe"',
           '!define UNINSTALL_REGISTRY_KEY "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.minnex.photos"',
           '!define UNINSTALL_REGISTRY_KEY_2 "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.minnex.photos.legacy"',
-          "!define allowToChangeInstallationDirectory",
+          "!ifndef ONE_CLICK",
+          "  !define allowToChangeInstallationDirectory",
+          "!endif",
           "Var perUserInstallationFolder",
           "Var hasPerMachineInstallation",
           "Var hasPerUserInstallation",
@@ -366,21 +465,28 @@ describe("zero-space installation paths", () => {
           "    Call GetInQuotes",
           '    Pop "${Var}"',
           "  !macroend",
-          "  !define MUI_PAGE_CUSTOMFUNCTION_PRE instFilesPre",
-          "  Function instFilesPre",
-          '    ${StrContains} $0 "${APP_FILENAME}" $INSTDIR',
-          '    ${If} $0 == ""',
-          '      StrCpy $INSTDIR "$INSTDIR\\${APP_FILENAME}"',
-          "    ${EndIf}",
-          "  FunctionEnd",
+          "  !ifdef allowToChangeInstallationDirectory",
+          "    !define MUI_PAGE_CUSTOMFUNCTION_PRE instFilesPre",
+          "    Function instFilesPre",
+          '      ${StrContains} $0 "${APP_FILENAME}" $INSTDIR',
+          '      ${If} $0 == ""',
+          '        StrCpy $INSTDIR "$INSTDIR\\${APP_FILENAME}"',
+          "      ${EndIf}",
+          "    FunctionEnd",
+          "  !endif",
           "!endif",
           `!include "${generatedInclude}"`,
+          "!ifmacrodef customHeader",
+          "  !insertmacro customHeader",
+          "!endif",
           "!ifndef BUILD_UNINSTALLER",
           "  !insertmacro customPageAfterChangeDir",
           "!endif",
-          "Function invokeInstallModeHook",
-          "  !insertmacro customInstallMode",
-          "FunctionEnd",
+          "!ifndef ONE_CLICK",
+          "  Function invokeInstallModeHook",
+          "    !insertmacro customInstallMode",
+          "  FunctionEnd",
+          "!endif",
           'Section "Main"',
           '  StrCpy $perUserInstallationFolder ""',
           '  StrCpy $simulatedDParam ""',
@@ -390,12 +496,20 @@ describe("zero-space installation paths", () => {
           '  StrCpy $isForceCurrentInstall "0"',
           "  !ifndef BUILD_UNINSTALLER",
           "    !insertmacro customInit",
-          "    Call invokeInstallModeHook",
-          "    Call ${MUI_PAGE_CUSTOMFUNCTION_PRE}",
+          "    !ifndef ONE_CLICK",
+          "      Call invokeInstallModeHook",
+          "      Call ${MUI_PAGE_CUSTOMFUNCTION_PRE}",
+          "    !endif",
+          "    !ifdef MINNEX_FAST_EXTRACT",
+          "      GetFunctionAddress $R8 minnexExtractProgressCallback",
+          '      DetailPrint "$R8"',
+          "    !endif",
           "    !insertmacro customUnInstallCheck",
           "    !insertmacro customInstall",
           "  !else",
-          "    Call invokeInstallModeHook",
+          "    !ifndef ONE_CLICK",
+          "      Call invokeInstallModeHook",
+          "    !endif",
           "    !insertmacro customUnInstall",
           "  !endif",
           '  DetailPrint "$perUserInstallationFolder|$simulatedDParam|$isUpdatedFlag|$hasPerMachineInstallation|$hasPerUserInstallation|$isForceCurrentInstall"',
@@ -406,6 +520,21 @@ describe("zero-space installation paths", () => {
         const installerCompile = spawnSync(MAKENSIS_BIN!, ["-WX", compileHarnessPath], { encoding: "utf8" });
         expect(installerCompile.status, `${installerCompile.stdout}\n${installerCompile.stderr}`).toBe(0);
         expect(existsSync(compiledInstallerExe)).toBe(true);
+
+        const oneClickExe = path.join(tmpDir, "compile-oneclick.exe");
+        const oneClickHarnessPath = path.join(tmpDir, "compile-oneclick.nsi");
+        writeFileSync(
+          oneClickHarnessPath,
+          compileHarness.replace(`OutFile "${compiledInstallerExe}"`, `OutFile "${oneClickExe}"`),
+          "utf8",
+        );
+        const oneClickCompile = spawnSync(
+          MAKENSIS_BIN!,
+          ["-WX", "-DONE_CLICK", "-DRUN_AFTER_FINISH", "-DMINNEX_FAST_EXTRACT", oneClickHarnessPath],
+          { encoding: "utf8" },
+        );
+        expect(oneClickCompile.status, `${oneClickCompile.stdout}\n${oneClickCompile.stderr}`).toBe(0);
+        expect(existsSync(oneClickExe)).toBe(true);
 
         const uninstallerHarnessPath = path.join(tmpDir, "compile-uninstaller.nsi");
         writeFileSync(
@@ -418,6 +547,53 @@ describe("zero-space installation paths", () => {
         });
         expect(uninstallerCompile.status, `${uninstallerCompile.stdout}\n${uninstallerCompile.stderr}`).toBe(0);
         expect(existsSync(compiledUninstallerExe)).toBe(true);
+
+        const oneClickUninstallerExe = path.join(tmpDir, "compile-oneclick-uninstaller.exe");
+        const oneClickUninstallerPath = path.join(tmpDir, "compile-oneclick-uninstaller.nsi");
+        writeFileSync(
+          oneClickUninstallerPath,
+          compileHarness.replace(`OutFile "${compiledInstallerExe}"`, `OutFile "${oneClickUninstallerExe}"`),
+          "utf8",
+        );
+        const oneClickUninstallerCompile = spawnSync(
+          MAKENSIS_BIN!,
+          ["-WX", "-DONE_CLICK", "-DBUILD_UNINSTALLER", "-DMINNEX_FAST_EXTRACT", oneClickUninstallerPath],
+          { encoding: "utf8" },
+        );
+        expect(oneClickUninstallerCompile.status, `${oneClickUninstallerCompile.stdout}\n${oneClickUninstallerCompile.stderr}`).toBe(0);
+        expect(existsSync(oneClickUninstallerExe)).toBe(true);
+
+        // Verify -X!addincludedir resolves our fast-extract override ahead of later !addincludedir entries.
+        const includeOrderA = path.join(tmpDir, "inc-a");
+        const includeOrderB = path.join(tmpDir, "inc-b");
+        mkdirSync(includeOrderA, { recursive: true });
+        mkdirSync(includeOrderB, { recursive: true });
+        writeFileSync(path.join(includeOrderA, "probe.nsh"), '!define MINNEX_PROBE_OWNER "override"\r\n', "utf8");
+        writeFileSync(path.join(includeOrderB, "probe.nsh"), '!define MINNEX_PROBE_OWNER "default"\r\n', "utf8");
+        const includeOrderHarness = path.join(tmpDir, "include-order.nsi");
+        writeFileSync(
+          includeOrderHarness,
+          [
+            "Unicode true",
+            "RequestExecutionLevel user",
+            `OutFile "${path.join(tmpDir, "include-order.exe")}"`,
+            `!addincludedir "${includeOrderB}"`,
+            '!include "probe.nsh"',
+            '!if "${MINNEX_PROBE_OWNER}" != "override"',
+            '  !error "Expected -X!addincludedir override directory to take precedence"',
+            "!endif",
+            'Section "Main"',
+            '  DetailPrint "${MINNEX_PROBE_OWNER}"',
+            "SectionEnd",
+          ].join("\r\n"),
+          "utf8",
+        );
+        const includeOrderCompile = spawnSync(
+          MAKENSIS_BIN!,
+          ["-WX", `-X!addincludedir "${includeOrderA}"`, includeOrderHarness],
+          { encoding: "utf8" },
+        );
+        expect(includeOrderCompile.status, `${includeOrderCompile.stdout}\n${includeOrderCompile.stderr}`).toBe(0);
 
         // Negative makensis -WX check: omitting Call instFilesPre leaves instFilesPre unreferenced and fails -WX.
         const brokenInclude = path.join(tmpDir, "broken-installer.nsh");
@@ -459,12 +635,12 @@ describe("zero-space installation paths", () => {
                 "StrCpy $R1 $simulatedUninstallString",
               )
               .replace(
-                "    !insertmacro minnexApplyDefaultInstDir\n    Abort",
-                '    !insertmacro minnexApplyDefaultInstDir\n    StrCpy $modeAborted "1"\n    Return',
+                "      !insertmacro minnexApplyDefaultInstDir\n      Abort",
+                '      !insertmacro minnexApplyDefaultInstDir\n      StrCpy $modeAborted "1"\n      Return',
               )
               .replace(
-                "    !insertmacro minnexApplyDefaultInstDir\r\n    Abort",
-                '    !insertmacro minnexApplyDefaultInstDir\r\n    StrCpy $modeAborted "1"\r\n    Return',
+                "      !insertmacro minnexApplyDefaultInstDir\r\n      Abort",
+                '      !insertmacro minnexApplyDefaultInstDir\r\n      StrCpy $modeAborted "1"\r\n      Return',
               ),
             "utf8",
           );
@@ -482,6 +658,7 @@ describe("zero-space installation paths", () => {
             '!include "LogicLib.nsh"',
             `!addincludedir "${nsisIncludeDir}"`,
             '!include "StrContains.nsh"',
+            '!define PRODUCT_NAME "Minnex Photos"',
             '!define APP_FILENAME "MinnexPhotos"',
             '!define APP_EXECUTABLE_FILENAME "MinnexPhotos.exe"',
             '!define UNINSTALL_REGISTRY_KEY "Software\\MinnexScratchUnused"',

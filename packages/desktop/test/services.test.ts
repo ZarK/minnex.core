@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,15 +9,18 @@ import { probe } from "@tjalve/minnex-node-client";
 import { builderConfig } from "../src/builder.js";
 import {
   SERVICES_BUNDLE_FORMAT,
+  defaultServicesStageMode,
   installServices,
   pinServices,
   readClients,
+  repackStagedServices,
   servicesAction,
   servicesStatus,
   serviceTarget,
   stageServices,
   uninstallServices,
   withServicesLock,
+  type ServicesProgress,
 } from "../src/services.js";
 
 const tar = process.platform === "win32" ? path.join(process.env.SystemRoot ?? process.env.windir ?? "", "System32", "tar.exe") : "tar";
@@ -50,13 +53,18 @@ function packageService(out: string, app: string, version: string, target: strin
 }
 
 /** An app's resources folder with staged services, as pack makes it. */
-function resourcesWith(root: string, versions: Record<string, string>, target = serviceTarget()): string {
+function resourcesWith(
+  root: string,
+  versions: Record<string, string>,
+  target = serviceTarget(),
+  mode?: "unpacked" | "archive",
+): string {
   const payloads = mkdtempSync(path.join(root, "payloads-"));
   for (const [app, version] of Object.entries(versions)) packageService(payloads, app, version, target);
   const pins = path.join(payloads, "services.json");
   pinServices({ from: payloads, file: pins });
   const resources = mkdtempSync(path.join(root, "resources-"));
-  stageServices({ pins, from: payloads, target, out: path.join(resources, "services") });
+  stageServices({ pins, from: payloads, target, out: path.join(resources, "services"), ...(mode ? { mode } : {}) });
   return resources;
 }
 
@@ -68,25 +76,104 @@ function program(root: string, name: string): string {
 }
 
 describe("services.json and staging", () => {
-  it("pins the packaged archives per target and stages a target", () => {
+  it("selects unpacked staging on macOS and archive staging on Windows and Linux", () => {
+    expect(defaultServicesStageMode("osx-arm64")).toBe("unpacked");
+    expect(defaultServicesStageMode("osx-x64")).toBe("unpacked");
+    expect(defaultServicesStageMode("win-x64")).toBe("archive");
+    expect(defaultServicesStageMode("win-arm64")).toBe("archive");
+    expect(defaultServicesStageMode("linux-x64")).toBe("archive");
+    expect(defaultServicesStageMode("linux-arm64")).toBe("archive");
+  });
+
+  it("pins the packaged archives per target and stages archive-mode on Windows/Linux (3 files) and unpacked-mode on macOS", () => {
     const { root } = scratch();
     const payloads = path.join(root, "payloads");
     mkdirSync(payloads);
     packageService(payloads, "node", "0.1.0", "win-x64");
-    packageService(payloads, "node", "0.1.0", "osx-arm64");
     packageService(payloads, "user", "0.1.0", "win-x64");
+    packageService(payloads, "node", "0.1.0", "linux-x64");
+    packageService(payloads, "user", "0.1.0", "linux-x64");
+    packageService(payloads, "node", "0.1.0", "osx-arm64");
     const pins = pinServices({ from: payloads, file: path.join(root, "services.json") });
-    expect(Object.keys(pins.services.node!.targets).sort()).toEqual(["osx-arm64", "win-x64"]);
+    expect(Object.keys(pins.services.node!.targets).sort()).toEqual(["linux-x64", "osx-arm64", "win-x64"]);
     expect(pins.services.user!.targets["win-x64"]!.sha256).toMatch(/^[0-9a-f]{64}$/);
 
-    const out = path.join(root, "staged");
-    const bundle = stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "win-x64", out });
-    expect(bundle.format).toBe(SERVICES_BUNDLE_FORMAT);
-    expect(readFileSync(path.join(out, "node", "minnex-node.exe"), "utf8")).toBe("node 0.1.0");
-    expect(existsSync(path.join(out, "node", "0.1.0"))).toBe(false);
-    expect(JSON.parse(readFileSync(path.join(out, "services.json"), "utf8")).services.user.version).toBe("0.1.0");
+    // Windows stages exactly 3 files: services.json + the 2 verified .tar.gz archives (no loose folders).
+    const winOut = path.join(root, "staged-win");
+    const winBundle = stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "win-x64", out: winOut });
+    expect(winBundle.format).toBe(SERVICES_BUNDLE_FORMAT);
+    expect(readdirSync(winOut).sort()).toEqual([
+      "minnex-node-0.1.0-win-x64.tar.gz",
+      "minnex-user-0.1.0-win-x64.tar.gz",
+      "services.json",
+    ]);
+    expect(JSON.parse(readFileSync(path.join(winOut, "services.json"), "utf8")).services.user.version).toBe("0.1.0");
+
+    // Linux also stages 3 files in archive mode.
+    const linuxOut = path.join(root, "staged-linux");
+    stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "linux-x64", out: linuxOut });
+    expect(readdirSync(linuxOut).sort()).toEqual([
+      "minnex-node-0.1.0-linux-x64.tar.gz",
+      "minnex-user-0.1.0-linux-x64.tar.gz",
+      "services.json",
+    ]);
+
     // user has no osx-arm64 archive
-    expect(() => stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "osx-arm64", out: path.join(root, "staged-mac") })).toThrow(/pins no osx-arm64 archive for user/);
+    expect(() => stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "osx-arm64", out: path.join(root, "staged-mac-fail") })).toThrow(/pins no osx-arm64 archive for user/);
+
+    // macOS stages unpacked directories so Mach-O signing can sign binaries before notarization.
+    packageService(payloads, "user", "0.1.0", "osx-arm64");
+    pinServices({ from: payloads, file: path.join(root, "services.json") });
+    const macOut = path.join(root, "staged-mac");
+    const macBundle = stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "osx-arm64", out: macOut });
+    expect(macBundle.format).toBe(SERVICES_BUNDLE_FORMAT);
+    expect(readdirSync(macOut).sort()).toEqual(["node", "services.json", "user"]);
+    expect(readFileSync(path.join(macOut, "node", "minnex-node.exe"), "utf8")).toBe("node 0.1.0");
+    expect(existsSync(path.join(macOut, "node", "0.1.0"))).toBe(false);
+  });
+
+  it("repacks signed services deterministically for Windows/Linux archive mode and updates SHA-256", async () => {
+    const { root, env, services } = scratch();
+    const payloads = path.join(root, "payloads");
+    mkdirSync(payloads);
+    packageService(payloads, "node", "0.1.0", "win-x64");
+    packageService(payloads, "user", "0.1.0", "win-x64");
+    const pinsFile = path.join(root, "services.json");
+    pinServices({ from: payloads, file: pinsFile });
+
+    // Simulate pack.ts signing hook: stage unpacked, sign binary in place, add a long >100-char nested file
+    // (verifying POSIX PAX path headers), then repack into archive mode across a wall-clock tick.
+    const signWork = path.join(root, "sign-work");
+    const unpackedBundle = stageServices({ pins: pinsFile, from: payloads, target: "win-x64", out: signWork, mode: "unpacked" });
+    writeFileSync(path.join(signWork, "node", "minnex-node.exe"), "node 0.1.0 [signed]");
+    const longRelDir = path.join("nested", "deeply-nested-segment-alpha", "deeply-nested-segment-beta", "deeply-nested-segment-gamma");
+    mkdirSync(path.join(signWork, "node", longRelDir), { recursive: true });
+    writeFileSync(path.join(signWork, "node", longRelDir, "payload-manifest-entry.txt"), "long-path-ok");
+
+    const repacked1 = path.join(root, "repacked-1", "services");
+    const repacked2 = path.join(root, "repacked-2", "services");
+    const bundle1 = repackStagedServices({ unpackedDir: signWork, out: repacked1, bundle: unpackedBundle });
+    await new Promise((r) => setTimeout(r, 1100));
+    const bundle2 = repackStagedServices({ unpackedDir: signWork, out: repacked2, bundle: unpackedBundle });
+
+    expect(readdirSync(repacked1).sort()).toEqual([
+      "minnex-node-0.1.0-win-x64.tar.gz",
+      "minnex-user-0.1.0-win-x64.tar.gz",
+      "services.json",
+    ]);
+    expect(bundle1.services.node!.sha256).not.toBe(unpackedBundle.services.node!.sha256);
+    expect(bundle1.services.node!.sha256).toBe(bundle2.services.node!.sha256);
+    expect(bundle1.services.user!.sha256).toBe(bundle2.services.user!.sha256);
+
+    const installed = await installServices({
+      resources: path.dirname(repacked1),
+      services,
+      env,
+      client: { app: "hello", productName: "Minnex Hello", version: "0.1.0", program: program(root, "hello") },
+    });
+    expect(installed!.copies.map((c) => `${c.app} ${c.action}`)).toEqual(["node installed", "user installed"]);
+    expect(readFileSync(path.join(services, "node", "minnex-node.exe"), "utf8")).toBe("node 0.1.0 [signed]");
+    expect(readFileSync(path.join(services, "node", longRelDir, "payload-manifest-entry.txt"), "utf8")).toBe("long-path-ok");
   });
 
   it("refuses an archive whose SHA-256 is not the pinned one", () => {
@@ -97,6 +184,26 @@ describe("services.json and staging", () => {
     pinServices({ from: payloads, file: path.join(root, "services.json") });
     writeFileSync(path.join(payloads, "minnex-node-0.1.0-win-x64.tar.gz"), "changed");
     expect(() => stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "win-x64", out: path.join(root, "staged") })).toThrow(/not the pinned/);
+  });
+
+  it.runIf(process.platform !== "win32")("rejects archives containing symbolic links during archive-mode staging", () => {
+    const { root } = scratch();
+    const payloads = path.join(root, "payloads");
+    const name = "minnex-node-0.1.0-linux-x64";
+    const folder = path.join(payloads, name);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "service.json"), JSON.stringify({ format: "minnex.service/1", app: "node", version: "0.1.0", command: "minnex-node.exe", args: [] }));
+    writeFileSync(path.join(folder, "minnex-node.exe"), "node 0.1.0");
+    symlinkSync("/etc/hosts", path.join(folder, "evil-link"));
+    const archive = path.join(payloads, `${name}.tar.gz`);
+    expect(spawnSync(tar, ["-czf", archive, "-C", payloads, name]).status).toBe(0);
+    const sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    writeFileSync(path.join(payloads, `${name}.json`), JSON.stringify({ app: "node", version: "0.1.0", target: "linux-x64", archive: path.basename(archive), sha256 }));
+    pinServices({ from: payloads, file: path.join(root, "services.json") });
+
+    const out = path.join(root, "staged");
+    expect(() => stageServices({ pins: path.join(root, "services.json"), from: payloads, target: "linux-x64", out })).toThrow(/is a link/);
+    expect(existsSync(path.join(out, ".unpack-node"))).toBe(false);
   });
 
   it("packs the staged services with the NSIS hooks and the dmg note", () => {
@@ -354,5 +461,145 @@ describe("the services folder", () => {
     // A lock whose number is a live process that started after the lock was written is another process: it is taken over too.
     writeFileSync(path.join(services, "services.lock"), JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: "2020-01-01T00:00:00.000Z" }));
     expect(await withServicesLock(services, 2000, async () => "taken over again")).toBe("taken over again");
+  });
+
+  it("installs archive-mode bundles (win-x64/linux-x64), emits progress only when work runs, and supports atomic upgrades and rollback", async () => {
+    const { root, env, services } = scratch();
+    const client = { app: "hello", productName: "Minnex Hello", version: "0.1.0", program: program(root, "hello") };
+
+    const winResources = resourcesWith(root, { node: "1.0.0", user: "1.0.0" }, "win-x64");
+    expect(readdirSync(path.join(winResources, "services")).sort()).toEqual([
+      "minnex-node-1.0.0-win-x64.tar.gz",
+      "minnex-user-1.0.0-win-x64.tar.gz",
+      "services.json",
+    ]);
+
+    const events: ServicesProgress[] = [];
+    const first = await installServices({
+      resources: winResources,
+      services,
+      env,
+      client,
+      onProgress: (p) => events.push(p),
+    });
+    expect(first!.copies.map((c) => `${c.app} ${c.action}`)).toEqual(["node installed", "user installed"]);
+    expect(readFileSync(path.join(services, "node", "minnex-node.exe"), "utf8")).toBe("node 1.0.0");
+    expect(readFileSync(path.join(services, "user", "lib", "part.txt"), "utf8")).toBe("a part");
+    expect(events).toEqual([
+      { step: "verifying", index: 1, total: 2, app: "node" },
+      { step: "extracting", index: 1, total: 2, app: "node" },
+      { step: "installing", index: 1, total: 2, app: "node" },
+      { step: "verifying", index: 2, total: 2, app: "user" },
+      { step: "extracting", index: 2, total: 2, app: "user" },
+      { step: "installing", index: 2, total: 2, app: "user" },
+    ]);
+    expect(readdirSync(services).some((n) => n.includes(".staging") || n.includes(".backup-"))).toBe(false);
+
+    // Re-running when already present is an instant no-op and emits zero progress events.
+    const secondEvents: ServicesProgress[] = [];
+    const second = await installServices({
+      resources: winResources,
+      services,
+      env,
+      client,
+      onProgress: (p) => secondEvents.push(p),
+    });
+    expect(second!.copies.map((c) => c.action)).toEqual(["present", "present"]);
+    expect(secondEvents).toEqual([]);
+
+    // Upgrading only 1 of 2 services reports index 1 of 1 for the single pending upgrade.
+    const upgradeResources = resourcesWith(root, { node: "1.0.0", user: "1.1.0" }, "win-x64");
+    const upgradeEvents: ServicesProgress[] = [];
+    const upgraded = await installServices({
+      resources: upgradeResources,
+      services,
+      env,
+      client,
+      onProgress: (p) => upgradeEvents.push(p),
+    });
+    expect(upgraded!.copies.map((c) => `${c.app} ${c.action}`)).toEqual(["node present", "user installed"]);
+    expect(upgradeEvents).toEqual([
+      { step: "verifying", index: 1, total: 1, app: "user" },
+      { step: "extracting", index: 1, total: 1, app: "user" },
+      { step: "installing", index: 1, total: 1, app: "user" },
+    ]);
+    expect(readFileSync(path.join(services, "user", "minnex-user.exe"), "utf8")).toBe("user 1.1.0");
+
+    // Rollback on swap failure in archive mode leaves 1.1.0 intact with zero staging/backup leftovers.
+    let calls = 0;
+    const fsPromises = await import("node:fs/promises");
+    await expect(
+      installServices({
+        resources: resourcesWith(root, { user: "1.2.0" }, "win-x64"),
+        services,
+        env,
+        client,
+        swapRename: async (from, to) => {
+          calls++;
+          if (calls === 2) throw new Error("simulated archive swap failure");
+          await fsPromises.default.rename(from, to);
+        },
+      }),
+    ).rejects.toThrow(/simulated archive swap failure/);
+    expect(readFileSync(path.join(services, "user", "minnex-user.exe"), "utf8")).toBe("user 1.1.0");
+    expect(readdirSync(services).some((n) => n.includes(".staging") || n.includes(".backup-"))).toBe(false);
+  });
+
+  it("rejects tampered archive SHA-256, traversal archive names, and symlink payloads at install time", async () => {
+    const { root, env, services } = scratch();
+    const client = { app: "hello", productName: "Minnex Hello", version: "0.1.0", program: program(root, "hello") };
+
+    // 1. Tampered .tar.gz inside resources/services/
+    const tampered = resourcesWith(root, { node: "1.0.0" }, "win-x64");
+    writeFileSync(path.join(tampered, "services", "minnex-node-1.0.0-win-x64.tar.gz"), "corrupted-bytes");
+    await expect(installServices({ resources: tampered, services, env, client })).rejects.toThrow(/not the pinned/);
+    expect(existsSync(path.join(services, "node"))).toBe(false);
+    expect(readdirSync(services).some((n) => n.includes(".staging"))).toBe(false);
+
+    // 2. Path traversal in services.json archive field
+    const traversal = resourcesWith(root, { node: "1.0.0" }, "linux-x64");
+    const bundlePath = path.join(traversal, "services", "services.json");
+    const bundle = JSON.parse(readFileSync(bundlePath, "utf8")) as { services: { node: { archive: string } } };
+    bundle.services.node.archive = "../escape.tar.gz";
+    writeFileSync(bundlePath, JSON.stringify(bundle));
+    await expect(installServices({ resources: traversal, services, env, client })).rejects.toThrow(/invalid archive name/);
+
+    // 3. Symlink inside archive even if bundle sha256 matches
+    if (process.platform !== "win32") {
+      const evilRoot = mkdtempSync(path.join(root, "evil-archive-"));
+      const name = "minnex-node-1.0.0-linux-x64";
+      const folder = path.join(evilRoot, name);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "service.json"), JSON.stringify({ format: "minnex.service/1", app: "node", version: "1.0.0", command: "minnex-node.exe", args: [] }));
+      writeFileSync(path.join(folder, "minnex-node.exe"), "node 1.0.0");
+      symlinkSync("/etc/hosts", path.join(folder, "bad-link"));
+      const resources = path.join(evilRoot, "resources");
+      mkdirSync(path.join(resources, "services"), { recursive: true });
+      const archive = path.join(resources, "services", `${name}.tar.gz`);
+      expect(spawnSync(tar, ["-czf", archive, "-C", evilRoot, name]).status).toBe(0);
+      const sha256 = createHash("sha256").update(readFileSync(archive)).digest("hex");
+      writeFileSync(
+        path.join(resources, "services", "services.json"),
+        JSON.stringify({ format: SERVICES_BUNDLE_FORMAT, target: "linux-x64", services: { node: { version: "1.0.0", archive: path.basename(archive), sha256 } } }),
+      );
+      await expect(installServices({ resources, services, env, client })).rejects.toThrow(/is a link/);
+      expect(existsSync(path.join(services, "node"))).toBe(false);
+      expect(readdirSync(services).some((n) => n.includes(".staging"))).toBe(false);
+    }
+  });
+
+  it("installs macOS unpacked-mode bundles with onProgress events", async () => {
+    const { root, env, services } = scratch();
+    const client = { app: "hello", productName: "Minnex Hello", version: "0.1.0", program: program(root, "hello") };
+    const macResources = resourcesWith(root, { node: "1.0.0" }, "osx-arm64");
+    expect(readdirSync(path.join(macResources, "services")).sort()).toEqual(["node", "services.json"]);
+    const events: ServicesProgress[] = [];
+    const res = await installServices({ resources: macResources, services, env, client, onProgress: (p) => events.push(p) });
+    expect(res!.copies[0]!.action).toBe("installed");
+    expect(events).toEqual([
+      { step: "copying", index: 1, total: 1, app: "node" },
+      { step: "installing", index: 1, total: 1, app: "node" },
+    ]);
+    expect(readFileSync(path.join(services, "node", "minnex-node.exe"), "utf8")).toBe("node 1.0.0");
   });
 });

@@ -4,6 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   SERVICES_DMG_NOTE,
+  applyNsisFastExtractOptions,
   builderConfig,
   desktopAsset,
   executableName,
@@ -14,6 +15,8 @@ import {
   nsisInstallerScript,
   parseBuildArch,
   parseDesktopTarget,
+  prepareNsisFastExtractOverride,
+  resolveAppBuilderNsisDir,
   rewriteLinuxFpmOptions,
   type BuildArch,
   type BuilderOptions,
@@ -28,7 +31,7 @@ import {
   signAndNotarizeMacDmg,
   signMachOInDirectory,
 } from "./mac-signing.js";
-import { readServiceManifest, serviceTarget, stageServices } from "./services.js";
+import { defaultServicesStageMode, readServiceManifest, repackStagedServices, serviceTarget, stageServices } from "./services.js";
 import {
   assertReleaseVersion,
   checkUpdateFiles,
@@ -196,22 +199,38 @@ export async function pack(options: PackOptions): Promise<PackResult> {
   if (config.services) {
     const staged = path.join(buildDir, "services");
     rmSync(staged, { recursive: true, force: true });
-    const bundle = stageServices({
-      pins: path.resolve(projectDir, config.services.pins ?? "services.json"),
-      from: path.resolve(projectDir, config.services.from),
-      target,
-      out: staged,
-      log,
-    });
     if (config.services.sign) {
       const hook = (await import(pathToFileURL(path.resolve(projectDir, config.services.sign)).href)) as { default?: (input: unknown) => Promise<void> };
       if (typeof hook.default !== "function") throw new Error(`${config.services.sign} must export a default function.`);
+      const stageMode = defaultServicesStageMode(target);
+      const signWorkDir = stageMode === "archive" ? path.join(buildDir, "services-signing") : staged;
+      if (stageMode === "archive") rmSync(signWorkDir, { recursive: true, force: true });
+      const bundle = stageServices({
+        pins: path.resolve(projectDir, config.services.pins ?? "services.json"),
+        from: path.resolve(projectDir, config.services.from),
+        target,
+        out: signWorkDir,
+        mode: "unpacked",
+        log,
+      });
       const services = Object.entries(bundle.services).map(([app, s]) => {
-        const folder = path.join(staged, app);
+        const folder = path.join(signWorkDir, app);
         return { app, version: s.version, folder, command: path.join(folder, readServiceManifest(folder, app, s.version).command) };
       });
       await hook.default({ services, target, platform: process.platform });
       log(`Ran the signing hook ${config.services.sign} on ${services.length} services.`);
+      if (stageMode === "archive") {
+        repackStagedServices({ unpackedDir: signWorkDir, out: staged, bundle, log });
+        rmSync(signWorkDir, { recursive: true, force: true });
+      }
+    } else {
+      stageServices({
+        pins: path.resolve(projectDir, config.services.pins ?? "services.json"),
+        from: path.resolve(projectDir, config.services.from),
+        target,
+        out: staged,
+        log,
+      });
     }
     builder.services = path.relative(projectDir, staged).replaceAll("\\", "/");
     const note = path.join(buildDir, SERVICES_DMG_NOTE);
@@ -242,6 +261,14 @@ export async function pack(options: PackOptions): Promise<PackResult> {
     build: (options: Record<string, unknown>) => Promise<string[]>;
   };
 
+  let nsisFastExtractDir: string | undefined;
+  if (process.platform === "win32") {
+    const appBuilderNsisIncludeDir = path.join(resolveAppBuilderNsisDir(projectDir), "include");
+    const overrideOut = path.join(buildDir, "nsis-override");
+    rmSync(overrideOut, { recursive: true, force: true });
+    nsisFastExtractDir = prepareNsisFastExtractOverride(appBuilderNsisIncludeDir, overrideOut).dir;
+  }
+
   log(`electron-builder --projectDir ${projectDir} --config ${generated} --${arch}${options.dir ? " --dir" : ""}`);
   const previousAutoDiscovery = process.env.CSC_IDENTITY_AUTO_DISCOVERY;
   const previousCscName = process.env.CSC_NAME;
@@ -264,6 +291,27 @@ export async function pack(options: PackOptions): Promise<PackResult> {
       x64: arch === "x64",
       arm64: arch === "arm64",
       effectiveOptionComputed: async (computed: unknown) => {
+        // Intercept NsisTarget ([defines, commands]) on Windows to inject the single-pass direct
+        // extraction override ahead of app-builder-lib's default templates/nsis/include.
+        if (
+          process.platform === "win32" &&
+          nsisFastExtractDir &&
+          Array.isArray(computed) &&
+          computed.length === 2 &&
+          !Array.isArray(computed[0]) &&
+          typeof computed[0] === "object" &&
+          computed[0] !== null &&
+          typeof computed[1] === "object" &&
+          computed[1] !== null &&
+          "APP_FILENAME" in (computed[0] as Record<string, unknown>) &&
+          "OutFile" in (computed[1] as Record<string, unknown>)
+        ) {
+          applyNsisFastExtractOptions(
+            computed[0] as Record<string, unknown>,
+            computed[1] as Record<string, unknown>,
+            nsisFastExtractDir,
+          );
+        }
         // Intercept FpmTarget ([args, desktopFilePath]) on Linux to install into /opt/minnex/<app>
         // and enforce exact rpm/pacman architecture names and Wayland .desktop defaults.
         if (
