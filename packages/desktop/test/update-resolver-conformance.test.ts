@@ -218,4 +218,30 @@ describe("Section 7 cross-platform resolver conformance suite", () => {
       ),
     ).toEqual([]);
   });
+
+  it("evaluates security metadata independently of UI category (manual release carrying security pause still pauses surfaces)", () => {
+    const vector = fixture.vectors.find((v) => v.id === "manual_with_migration")!;
+    const feed = buildFixtureFeed(vector);
+    feed.releases[0]!.security = {
+      scope: "node",
+      advisoryId: "MINNEX-SA-2027-005",
+      pauseSurfaceUntilUpdated: true,
+    };
+
+    const plan = resolveEffectiveUpdatePlan(feed, {
+      installedVersion: "0.9.7",
+      channel: "latest",
+      target: "win-x64",
+      installKind: "nsis",
+      capabilities: { nodePairedOrListening: true },
+    });
+    expect(plan.action).toBe("update_available");
+    if (plan.action === "update_available") {
+      expect(plan.effectiveCategory).toBe("manual");
+      expect(plan.requiresMigrationSnapshot).toBe(true);
+      expect(plan.pauseSurfaces).toEqual(["node"]);
+      expect(plan.advisoryId).toBe("MINNEX-SA-2027-005");
+      expect(plan.securityRequiredVersion).toBe("0.9.8");
+    }
+  });
 });

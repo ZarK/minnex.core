@@ -536,7 +536,7 @@ export function resolveEffectiveUpdatePlan(
   for (const r of range) {
     const platformApplies = r.platforms.includes("all") || r.platforms.includes(context.target);
     if (!platformApplies) continue;
-    if (r.category === "security" && r.security) {
+    if (r.security != null) {
       const scope = r.security.scope;
       const active =
         scope === "always" ||
@@ -652,7 +652,7 @@ export function resolveEffectiveUpdatePlan(
       }
     }
 
-    if (r.category === "security" && r.security) {
+    if (r.security != null) {
       const scope = r.security.scope;
       const active =
         scope === "always" ||
@@ -1529,6 +1529,11 @@ export class UpdateController {
         !this._verifiedArtifactPath
       ) {
         this.clearReadyState();
+        this.setState({
+          status: "error",
+          message: "missing_verified_plan_or_artifact",
+          checkedAt: (this.options.now ?? (() => new Date()))().toISOString(),
+        });
         return { allowAutoInstall: false, reason: "missing_verified_plan_or_artifact" };
       }
       if (this._verifiedPlan.requiresMigrationSnapshot || !this._verifiedPlan.autoInstallOnAppQuit) {
@@ -1539,6 +1544,11 @@ export class UpdateController {
       if (!recheck.ok) {
         this.log(`Before-quit artifact re-verification failed: ${recheck.reason}`);
         this.clearReadyState();
+        this.setState({
+          status: "error",
+          message: `artifact_reverify_failed: ${recheck.reason}`,
+          checkedAt: (this.options.now ?? (() => new Date()))().toISOString(),
+        });
         return { allowAutoInstall: false, reason: "artifact_reverify_failed" };
       }
       this.options.updater.autoInstallOnAppQuit = true;

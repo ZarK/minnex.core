@@ -431,6 +431,24 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       expect(revRollback.ok).toBe(false);
       if (!revRollback.ok) expect(revRollback.code).toBe("revocation_sequence_rollback");
 
+      // 5b. Backdated revocation publishedAt outside Cold Root [notBefore, notAfter]
+      const backdatedRev = signRevocationList(
+        {
+          format: KEY_REVOCATION_FORMAT,
+          issuerRootKeyId: "root-2027-v1",
+          sequence: 2,
+          publishedAt: "2020-01-01T00:00:00Z", // before root.notBefore (2027-01-01)
+          revokedKeys: [],
+        },
+        chain.rootPair,
+      );
+      const backdatedRevRes = verifyRevocationList(backdatedRev, {
+        trustAnchors: [chain.rootAnchor],
+        now: marchNow,
+      });
+      expect(backdatedRevRes.ok).toBe(false);
+      if (!backdatedRevRes.ok) expect(backdatedRevRes.code).toBe("root_key_expired");
+
       // 6. Expired cert (both by feed.publishedAt AND by trusted wall-clock `now` even when feed.publishedAt was valid!)
       const expiredFeed = signUpdateFeed(
         { ...chain.unsignedFeed, publishedAt: "2028-06-01T00:00:00Z" },

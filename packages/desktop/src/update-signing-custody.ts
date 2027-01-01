@@ -4,6 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, 
 import os from "node:os";
 import path from "node:path";
 import {
+  DOMAIN_UPDATE_FEED,
   canonicalizeJcs,
   exportHybridPublicKeys,
   generateHybridKeyPair,
@@ -12,6 +13,7 @@ import {
   signUpdateFeed,
   signUpdateTimestamp,
   verifyFeed,
+  verifyHybridDocument,
   verifyReleaseCertificate,
   verifyRevocationList,
   verifyUpdateTimestamp,
@@ -30,9 +32,11 @@ import {
   SIGNING_CERT_FORMAT,
   UPDATE_FEED_FORMAT,
   UPDATE_TIMESTAMP_FORMAT,
+  compareSemver,
   parseHybridPublicKeys,
   parseKeyRevocationList,
   parseReleaseManifest,
+  parseSemver,
   parseSigningCert,
   parseUpdateFeedDocument,
   type FeedArtifactEntry,
@@ -1204,6 +1208,8 @@ export interface ReleaseProvenanceSpec {
   workflow: string;
   /** Optional local git repository directory for `git verify-tag`. */
   repoDir?: string;
+  /** Optional approved tag signer identity/email checked against git verify-tag or GitHub verified tag metadata. */
+  expectedTagSigner?: string;
 }
 
 export interface ProvenanceVerificationInput {
@@ -1218,10 +1224,49 @@ const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
 const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
+function attestationJsonMatchesCommit(node: unknown, expectedCommit: string): boolean {
+  if (typeof node === "string") {
+    return node.toLowerCase() === expectedCommit.toLowerCase();
+  }
+  if (Array.isArray(node)) {
+    return node.some((item) => attestationJsonMatchesCommit(item, expectedCommit));
+  }
+  if (node && typeof node === "object") {
+    return Object.values(node as Record<string, unknown>).some((val) =>
+      attestationJsonMatchesCommit(val, expectedCommit),
+    );
+  }
+  return false;
+}
+
+function collectAttestationSubjectSha256s(node: unknown, out: Set<string>): void {
+  if (Array.isArray(node)) {
+    for (const item of node) collectAttestationSubjectSha256s(item, out);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const rec = node as Record<string, unknown>;
+  if (Array.isArray(rec.subject)) {
+    for (const subj of rec.subject) {
+      if (subj && typeof subj === "object") {
+        const digest = (subj as Record<string, unknown>).digest;
+        if (digest && typeof digest === "object" && typeof (digest as Record<string, unknown>).sha256 === "string") {
+          out.add(((digest as Record<string, unknown>).sha256 as string).toLowerCase());
+        }
+      }
+    }
+  }
+  for (const val of Object.values(rec)) {
+    collectAttestationSubjectSha256s(val, out);
+  }
+}
+
 /**
  * Default mandatory provenance verifier for `sign-release`:
- * 1. Verifies the signed Git tag resolves to the exact expected commit (`git verify-tag` or `gh api`).
- * 2. Runs `gh attestation verify` against `--repo` and `--signer-workflow` for EVERY new executable artifact.
+ * 1. Verifies the signed Git tag resolves to the exact expected commit (`git verify-tag` or `gh api`),
+ *    and checks `expectedTagSigner` when supplied.
+ * 2. Runs `gh attestation verify` against `--repo` and `--signer-workflow` for EVERY new executable artifact,
+ *    requiring non-empty parsed JSON attestation output bound to `provenance.commit` (and artifact SHA-256).
  */
 export async function defaultVerifyReleaseProvenance(input: ProvenanceVerificationInput): Promise<void> {
   const { provenance, artifactPaths, exec } = input;
@@ -1241,12 +1286,19 @@ export async function defaultVerifyReleaseProvenance(input: ProvenanceVerificati
     throw new Error("Provenance verification requires at least one executable artifact.");
   }
 
-  // 1. Verify signed tag and exact commit parity.
+  // 1. Verify signed tag, approved signer identity (when specified), and exact commit parity.
   const localRepoDir = provenance.repoDir ? path.resolve(provenance.repoDir) : null;
   if (localRepoDir && existsSync(path.join(localRepoDir, ".git"))) {
     const verifyTag = await exec("git", ["-C", localRepoDir, "verify-tag", provenance.tag]);
     if (verifyTag.exitCode !== 0) {
       throw new Error(`git verify-tag ${provenance.tag} failed: ${verifyTag.stderr.trim() || verifyTag.stdout.trim()}`);
+    }
+    if (provenance.expectedTagSigner) {
+      if (!verifyTag.stderr.includes(provenance.expectedTagSigner)) {
+        throw new Error(
+          `Verified tag ${provenance.tag} signer does not match expected tag signer "${provenance.expectedTagSigner}".`,
+        );
+      }
     }
     const rev = await exec("git", ["-C", localRepoDir, "rev-list", "-n", "1", provenance.tag]);
     const resolvedCommit = rev.stdout.trim();
@@ -1268,12 +1320,23 @@ export async function defaultVerifyReleaseProvenance(input: ProvenanceVerificati
     }
     const tagJson = JSON.parse(tagRes.stdout) as {
       object?: { sha?: string };
-      verification?: { verified?: boolean; reason?: string };
+      tagger?: { name?: string; email?: string };
+      verification?: { verified?: boolean; reason?: string; payload?: string };
     };
     if (tagJson.verification?.verified !== true) {
       throw new Error(
         `Tag ${provenance.tag} signature is not verified on GitHub (${String(tagJson.verification?.reason ?? "unverified")}).`,
       );
+    }
+    if (provenance.expectedTagSigner) {
+      const signerMatches =
+        tagJson.tagger?.email === provenance.expectedTagSigner ||
+        tagJson.tagger?.name === provenance.expectedTagSigner;
+      if (!signerMatches) {
+        throw new Error(
+          `Verified tag ${provenance.tag} signer does not match expected tag signer "${provenance.expectedTagSigner}".`,
+        );
+      }
     }
     if (tagJson.object?.sha !== provenance.commit) {
       throw new Error(
@@ -1300,11 +1363,35 @@ export async function defaultVerifyReleaseProvenance(input: ProvenanceVerificati
         `Artifact attestation verification failed for ${path.basename(artifactPath)}: ${att.stderr.trim() || att.stdout.trim()}`,
       );
     }
-    // Check commit binding if returned in JSON verification output.
-    if (att.stdout.trim().length > 0 && !att.stdout.includes(provenance.commit)) {
+    const rawJson = att.stdout.trim();
+    if (rawJson.length === 0) {
+      throw new Error(`Artifact attestation verification for ${path.basename(artifactPath)} returned empty JSON output.`);
+    }
+    let parsedAtt: unknown;
+    try {
+      parsedAtt = JSON.parse(rawJson);
+    } catch {
+      throw new Error(`Artifact attestation verification for ${path.basename(artifactPath)} returned invalid JSON.`);
+    }
+    if (Array.isArray(parsedAtt) && parsedAtt.length === 0) {
+      throw new Error(`Artifact attestation verification for ${path.basename(artifactPath)} returned zero attestations.`);
+    }
+    if (!attestationJsonMatchesCommit(parsedAtt, provenance.commit)) {
       throw new Error(
-        `Artifact attestation for ${path.basename(artifactPath)} does not reference expected commit ${provenance.commit}.`,
+        `Artifact attestation for ${path.basename(artifactPath)} does not bind expected commit ${provenance.commit}.`,
       );
+    }
+    if (existsSync(artifactPath)) {
+      const subjectDigests = new Set<string>();
+      collectAttestationSubjectSha256s(parsedAtt, subjectDigests);
+      if (subjectDigests.size > 0) {
+        const fileSha256 = createHash("sha256").update(readFileSync(artifactPath)).digest("hex");
+        if (!subjectDigests.has(fileSha256)) {
+          throw new Error(
+            `Artifact attestation subject SHA-256 for ${path.basename(artifactPath)} does not match actual file digest ${fileSha256}.`,
+          );
+        }
+      }
     }
   }
 }
@@ -1479,7 +1566,20 @@ export async function signReleaseFeed(
     );
   }
 
-  // Validate previousFeed continuity, retained channel heads, and automatic feedSequence derivation.
+  // Verify revocations.json FIRST so revocations are authenticated before checking previousFeed.
+  const { rawBytes: revRawBytes, parsed: parsedRevocations } = resolveRevocationsBytes(options.revocations);
+  const revCheck = verifyRevocationList(parsedRevocations, {
+    trustAnchors: options.trustAnchors,
+    now,
+  });
+  if (!revCheck.ok) {
+    throw new Error(`Revocations ledger failed verification: ${revCheck.reason}`);
+  }
+  const revSha256 = createHash("sha256").update(revRawBytes).digest("hex");
+  const revSizeBytes = revRawBytes.length;
+
+  // Validate previousFeed cryptographically (Cold Root cert chain + dual Ed25519/ML-DSA-65 signatures),
+  // contiguous history, retained channel heads, and automatic feedSequence derivation.
   let previousFeed: UpdateFeedDocument | null = null;
   let derivedFeedSequence: number;
   if (options.previousFeed !== undefined && options.previousFeed !== null) {
@@ -1487,6 +1587,32 @@ export async function signReleaseFeed(
     if (previousFeed.app !== options.unsignedFeed.app) {
       throw new Error(`previousFeed app "${previousFeed.app}" disagrees with feed app "${options.unsignedFeed.app}".`);
     }
+    const prevPublishedMs = Date.parse(previousFeed.publishedAt);
+    const prevRevokedSet = new Set<string>();
+    for (const entry of parsedRevocations.revokedKeys) {
+      if (entry.reason === "key_compromise" || Date.parse(entry.revokedAt) <= prevPublishedMs) {
+        prevRevokedSet.add(entry.keyId);
+      }
+    }
+    const prevCertCheck = verifyReleaseCertificate(previousFeed.signingCert, {
+      trustAnchors: options.trustAnchors,
+      now: previousFeed.publishedAt,
+      referenceTime: previousFeed.publishedAt,
+      allowedPurposes: ["update-feed-signing"],
+      revokedKeyIds: prevRevokedSet,
+    });
+    if (!prevCertCheck.ok) {
+      throw new Error(`previousFeed failed cryptographic certificate verification: ${prevCertCheck.reason}`);
+    }
+    const prevSigCheck = verifyHybridDocument(
+      DOMAIN_UPDATE_FEED,
+      previousFeed as unknown as Record<string, unknown>,
+      prevCertCheck.value.publicKeys,
+    );
+    if (!prevSigCheck.ok) {
+      throw new Error(`previousFeed failed dual Ed25519/ML-DSA-65 signature verification: ${prevSigCheck.reason}`);
+    }
+
     derivedFeedSequence = previousFeed.feedSequence + 1;
     if (options.minFeedSequence !== undefined && derivedFeedSequence < options.minFeedSequence) {
       throw new Error(
@@ -1526,8 +1652,30 @@ export async function signReleaseFeed(
     }
   }
 
+  // Enforce strict channel invariants: channels.latest must NEVER carry a prerelease or beta manifest.
+  if (parseSemver(options.unsignedFeed.channels.latest.version).prerelease.length > 0) {
+    throw new Error(
+      `channels.latest cannot reference prerelease version "${options.unsignedFeed.channels.latest.version}".`,
+    );
+  }
+  const latestManifest = options.unsignedFeed.releases.find(
+    (r) => r.version === options.unsignedFeed.channels.latest.version,
+  );
+  if (!latestManifest || latestManifest.channel !== "latest") {
+    throw new Error(
+      `channels.latest version "${options.unsignedFeed.channels.latest.version}" must correspond to a channel "latest" release manifest.`,
+    );
+  }
+  if (expectedManifest.channel === "latest" && parseSemver(expectedManifest.version).prerelease.length > 0) {
+    throw new Error(`Release manifest ${expectedManifest.version} on channel "latest" must not be a prerelease.`);
+  }
+  if (expectedManifest.channel === "beta" && options.unsignedFeed.channels.latest.version === expectedManifest.version) {
+    throw new Error(`Beta release manifest ${expectedManifest.version} cannot be published to channels.latest.`);
+  }
+
   // Validate channel heads: recompute digests from actual files for the new release head,
-  // and require retained channel heads to match previousFeed bit-for-bit.
+  // enforce strict SemVer advancement on updated heads, and require retained channel heads
+  // to match previousFeed bit-for-bit.
   const sums = parseSha256Sums(options.sha256SumsText);
   const absArtifactsDir = path.resolve(options.artifactsDir);
   const declaredNewArtifactNames = new Set<string>();
@@ -1575,13 +1723,29 @@ export async function signReleaseFeed(
       if (artifact.sha512 !== undefined && artifact.sha512 !== actualSha512) {
         throw new Error(`Artifact "${artifact.filename}" feed sha512 disagrees with actual file bytes.`);
       }
-      if (artifact.blockmapSha256) {
-        const blockmapPath = path.join(absArtifactsDir, `${artifact.filename}.blockmap`);
-        if (existsSync(blockmapPath)) {
-          const bmSha = createHash("sha256").update(readFileSync(blockmapPath)).digest("hex");
-          if (bmSha !== artifact.blockmapSha256) {
-            throw new Error(`Blockmap for "${artifact.filename}" sha256 disagrees with actual file bytes.`);
-          }
+      if (artifact.blockmapSha256 != null || artifact.blockmapUrl != null) {
+        if (!artifact.blockmapSha256) {
+          throw new Error(`Artifact "${artifact.filename}" declares blockmapUrl without blockmapSha256.`);
+        }
+        const blockmapName = `${artifact.filename}.blockmap`;
+        const blockmapPath = path.join(absArtifactsDir, blockmapName);
+        if (!existsSync(blockmapPath)) {
+          throw new Error(`Declared blockmap "${blockmapName}" is missing from artifactsDir (${absArtifactsDir}).`);
+        }
+        const bmStat = lstatSync(blockmapPath);
+        if (bmStat.isSymbolicLink() || !bmStat.isFile()) {
+          throw new Error(`Blockmap "${blockmapName}" must be a regular file, not a symbolic link.`);
+        }
+        const bmSha = createHash("sha256").update(readFileSync(blockmapPath)).digest("hex");
+        if (bmSha !== artifact.blockmapSha256) {
+          throw new Error(`Blockmap "${blockmapName}" sha256 (${bmSha}) disagrees with feed blockmapSha256 (${artifact.blockmapSha256}).`);
+        }
+        const bmExpectedSum = sums.get(blockmapName);
+        if (bmExpectedSum === undefined) {
+          throw new Error(`Missing SHA256SUMS.txt entry for declared blockmap "${blockmapName}".`);
+        }
+        if (bmExpectedSum !== bmSha) {
+          throw new Error(`Blockmap "${blockmapName}" sha256 disagrees with SHA256SUMS.txt.`);
         }
       }
       declaredNewArtifactNames.add(artifact.filename);
@@ -1602,7 +1766,17 @@ export async function signReleaseFeed(
   let verifiedBetaHead: FeedChannelHead | undefined;
   let matchedNewReleaseHead = false;
 
-  if (options.unsignedFeed.channels.latest.version === expectedManifest.version) {
+  if (expectedManifest.channel === "latest") {
+    if (options.unsignedFeed.channels.latest.version !== expectedManifest.version) {
+      throw new Error(
+        `Latest release manifest ${expectedManifest.version} must update channels.latest (got ${options.unsignedFeed.channels.latest.version}).`,
+      );
+    }
+    if (previousFeed && compareSemver(options.unsignedFeed.channels.latest.version, previousFeed.channels.latest.version) <= 0) {
+      throw new Error(
+        `channels.latest version "${options.unsignedFeed.channels.latest.version}" must be strictly greater than previousFeed.channels.latest.version "${previousFeed.channels.latest.version}".`,
+      );
+    }
     matchedNewReleaseHead = true;
     verifiedLatestHead = verifyNewChannelHead(options.unsignedFeed.channels.latest, "latest");
   } else {
@@ -1621,6 +1795,14 @@ export async function signReleaseFeed(
 
   if (options.unsignedFeed.channels.beta !== undefined) {
     if (options.unsignedFeed.channels.beta.version === expectedManifest.version) {
+      if (
+        previousFeed?.channels.beta &&
+        compareSemver(options.unsignedFeed.channels.beta.version, previousFeed.channels.beta.version) <= 0
+      ) {
+        throw new Error(
+          `channels.beta version "${options.unsignedFeed.channels.beta.version}" must be strictly greater than previousFeed.channels.beta.version "${previousFeed.channels.beta.version}".`,
+        );
+      }
       matchedNewReleaseHead = true;
       verifiedBetaHead = verifyNewChannelHead(options.unsignedFeed.channels.beta, "beta");
     } else {
@@ -1636,6 +1818,8 @@ export async function signReleaseFeed(
       }
       verifiedBetaHead = options.unsignedFeed.channels.beta;
     }
+  } else if (expectedManifest.channel === "beta") {
+    throw new Error(`Beta release manifest ${expectedManifest.version} requires channels.beta to be set to ${expectedManifest.version}.`);
   }
 
   if (!matchedNewReleaseHead) {
@@ -1661,18 +1845,6 @@ export async function signReleaseFeed(
     artifactPaths: newArtifactAbsPaths,
     exec,
   });
-
-  // Verify revocations.json against Cold Root trust anchors and compute exact binding digest/size.
-  const { rawBytes: revRawBytes, parsed: parsedRevocations } = resolveRevocationsBytes(options.revocations);
-  const revCheck = verifyRevocationList(parsedRevocations, {
-    trustAnchors: options.trustAnchors,
-    now,
-  });
-  if (!revCheck.ok) {
-    throw new Error(`Revocations ledger failed verification: ${revCheck.reason}`);
-  }
-  const revSha256 = createHash("sha256").update(revRawBytes).digest("hex");
-  const revSizeBytes = revRawBytes.length;
 
   const feedValidityDays = options.feedValidityDays ?? DEFAULT_FEED_VALIDITY_DAYS;
   if (!Number.isFinite(feedValidityDays) || feedValidityDays <= 0 || feedValidityDays > MAX_FEED_VALIDITY_DAYS) {
@@ -1826,8 +1998,19 @@ export interface RevokeSigningKeyOptions {
 export async function revokeSigningKey(
   options: RevokeSigningKeyOptions,
 ): Promise<{ revocations: KeyRevocationList; tier: SigningCustodyTier; outFile?: string }> {
-  const now = (options.now ?? new Date()).toISOString();
-  const prev = options.previousRevocations ? parseKeyRevocationList(options.previousRevocations) : null;
+  const nowDate = options.now ?? new Date();
+  const now = nowDate.toISOString();
+  let prev: KeyRevocationList | null = null;
+  if (options.previousRevocations !== undefined && options.previousRevocations !== null) {
+    const prevCheck = verifyRevocationList(options.previousRevocations, {
+      trustAnchors: options.trustAnchors,
+      now: nowDate,
+    });
+    if (!prevCheck.ok) {
+      throw new Error(`previousRevocations failed cryptographic verification: ${prevCheck.reason}`);
+    }
+    prev = prevCheck.value;
+  }
   const nextSequence = prev ? prev.sequence + 1 : 1;
   const existingEntries = prev ? prev.revokedKeys.filter((e) => e.keyId !== options.keyIdToRevoke) : [];
   const nextEntries = [

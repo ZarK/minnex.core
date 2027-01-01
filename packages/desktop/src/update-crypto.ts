@@ -492,6 +492,13 @@ export function verifyRevocationList(
   if (nowMs + skewMs < rootNotBefore || nowMs > rootNotAfter) {
     return { ok: false, code: "root_key_expired", reason: `Root key "${root.keyId}" is outside its validity window.` };
   }
+  if (publishedMs < rootNotBefore || publishedMs > rootNotAfter) {
+    return {
+      ok: false,
+      code: "root_key_expired",
+      reason: `Revocation list publishedAt (${parsed.publishedAt}) is outside root key "${root.keyId}" validity window [${root.notBefore}, ${root.notAfter}].`,
+    };
+  }
 
   const sigCheck = verifyHybridDocument(DOMAIN_KEY_REVOCATION, parsed as unknown as Record<string, unknown>, {
     ed25519SpkiBase64: root.ed25519SpkiBase64,

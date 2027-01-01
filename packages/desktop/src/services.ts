@@ -1226,6 +1226,14 @@ export async function applyOutOfBandNodeSecurityUpdate(
       ...pauseMeta,
     };
   }
+  if (plan.requiresMigrationSnapshot || plan.requireUserConfirmBeforeInstall) {
+    return {
+      status: "skipped",
+      reason: `Node security update ${plan.targetVersion} requires a migration snapshot or explicit user confirmation; skipping automatic hot-swap.`,
+      installedVersion,
+      ...pauseMeta,
+    };
+  }
   if (!plan.artifact) {
     return {
       status: "rejected",

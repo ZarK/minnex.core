@@ -93,7 +93,8 @@ const USAGE = `Usage: minnex-desktop <command>
       Windows DPAPI, or Linux libsecret via secret-tool) without ever passing secrets in argv.
   sign-release --unsigned <file> --out <file> --manifest <releases/vX.Y.Z.json> --checksums <SHA256SUMS.txt>
       --artifacts-dir <dir> --revocations <revocations.json> (--previous-feed <minnex-update.json> | --min-seq 1)
-      --repo <owner/repo> --commit <40-hex-sha> --tag <vX.Y.Z> --workflow <signer-workflow> [--repo-dir <dir>]
+      --repo <owner/repo> --commit <40-hex-sha> --tag <vX.Y.Z> --workflow <signer-workflow>
+      [--repo-dir <dir>] [--expected-tag-signer <identity>]
       [--timestamp-out <timestamp.json>] [--previous-timestamp <timestamp.json>]
       [--cert <release-cert.json>] [--timestamp-cert <timestamp-cert.json>] [--trust-anchor <root-anchor.public.json>]
       [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--timestamp-offline-vault <path>]
@@ -594,6 +595,7 @@ export async function main(argv: string[], io?: CliIoOptions): Promise<number> {
             tag,
             workflow,
             repoDir: flag(args, "--repo-dir"),
+            expectedTagSigner: flag(args, "--expected-tag-signer"),
           },
           provenanceVerifier: io?.provenanceVerifier,
           signingCert: certFile ? (JSON.parse(readFileSync(path.resolve(certFile), "utf8")) as ReleaseSigningCert) : undefined,

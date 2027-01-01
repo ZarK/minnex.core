@@ -1326,9 +1326,15 @@ describe("Sections 1, 2, 3: Unified signed UpdateController (Stage 0/1 policy, 2
           writeFileSync(stagedFile, Buffer.from("tampered-after-download"));
           expect(ctrl.handleBeforeQuit()).toMatchObject({ allowAutoInstall: false, reason: "artifact_reverify_failed" });
           expect(updater.autoInstallOnAppQuit).toBe(false);
+          expect(ctrl.state.status).toBe("error");
           expect(existsSync(stagedFile)).toBe(false);
           expect(await ctrl.installNow()).toBe(false);
           expect(updater.quitAndInstallCalls).toBe(0);
+
+          // If quit is cancelled, ctrl is NOT stuck in "ready": subsequent checkNow() re-runs and recovers!
+          updater.stagedPayload = artifactBytes;
+          expect(await ctrl.checkNow()).toEqual({ status: "ready", version: "0.9.3" });
+          expect(updater.autoInstallOnAppQuit).toBe(true);
         }
 
         // --- Case 3: HTTP 503 revocations endpoint fails closed (0 provider calls) ---

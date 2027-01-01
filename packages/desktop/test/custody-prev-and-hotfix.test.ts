@@ -691,8 +691,145 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     expect(validSeq2.feed.feedSequence).toBe(2);
     expect(validSeq2.timestamp.timestampSequence).toBe(2);
 
-    // 7. Revoking release-2027-v1 increments revocations sequence 1 -> 2 and invalidates the signed feed!
+    // 6b. Fail-closed regressions: forged previousFeed, beta on latest, channel downgrade, missing declared blockmap, forged previousRevocations!
+    const forgedPrevFeed = {
+      ...signedFeed1,
+      signatures: { ed25519: "A".repeat(86) + "==", mldsa65: signedFeed1.signatures.mldsa65 },
+    };
+    await expect(
+      signReleaseFeed({
+        unsignedFeed: { ...droppedHistoryFeed, releases: [manifest098, manifestBeta] },
+        expectedReleaseManifest: manifestBeta,
+        sha256SumsText: `${betaSha256}  ${betaExe}\n`,
+        artifactsDir: betaDir,
+        revocations: revRawBytes,
+        previousFeed: forgedPrevFeed,
+        provenance: { ...provenance098, tag: "v0.9.9-beta.1" },
+        provenanceVerifier: okProvenance,
+        trustAnchors: [rootAnchor],
+        now,
+        custody: { offlineVaultPath: path.join(keysDir, "release", "release-2027-v1.enc.json"), passphrase: relPass },
+      }),
+    ).rejects.toThrow(/previousFeed failed/);
+
+    // Beta prerelease on channels.latest MUST be rejected!
+    await expect(
+      signReleaseFeed({
+        unsignedFeed: {
+          ...unsignedFeed098,
+          channels: {
+            latest: {
+              version: "0.9.9-beta.1",
+              artifacts: {
+                "win-x64:nsis": {
+                  filename: betaExe,
+                  url: `https://minnex.app/updates/photos/download/0.9.9-beta.1/${betaExe}`,
+                  sizeBytes: betaBytes.length,
+                  sha256: betaSha256,
+                },
+              },
+            },
+          },
+          releases: [manifest098, manifestBeta],
+        },
+        expectedReleaseManifest: manifestBeta,
+        sha256SumsText: `${betaSha256}  ${betaExe}\n`,
+        artifactsDir: betaDir,
+        revocations: revRawBytes,
+        previousFeed: signedFeed1,
+        provenance: { ...provenance098, tag: "v0.9.9-beta.1" },
+        provenanceVerifier: okProvenance,
+        trustAnchors: [rootAnchor],
+        now,
+        custody: { offlineVaultPath: path.join(keysDir, "release", "release-2027-v1.enc.json"), passphrase: relPass },
+      }),
+    ).rejects.toThrow(/prerelease/);
+
+    // Downgrading channels.latest (0.9.8 -> 0.9.7) relative to previousFeed MUST be rejected!
+    const manifest097: ReleaseManifest = { ...manifest098, version: "0.9.7", category: "recommended", migration: undefined };
+    const exe097 = "Minnex.Photos-0.9.7-windows-x64.exe";
+    const dir097 = path.join(dir, "artifacts-097");
+    mkdirSync(dir097, { recursive: true });
+    writeFileSync(path.join(dir097, exe097), exeBytes);
+    await expect(
+      signReleaseFeed({
+        unsignedFeed: {
+          ...unsignedFeed098,
+          channels: {
+            latest: {
+              version: "0.9.7",
+              artifacts: {
+                "win-x64:nsis": {
+                  filename: exe097,
+                  url: `https://minnex.app/updates/photos/download/0.9.7/${exe097}`,
+                  sizeBytes: exeBytes.length,
+                  sha256: exeSha256,
+                },
+              },
+            },
+          },
+          releases: [manifest097, manifest098],
+        },
+        expectedReleaseManifest: manifest097,
+        sha256SumsText: `${exeSha256}  ${exe097}\n`,
+        artifactsDir: dir097,
+        revocations: revRawBytes,
+        previousFeed: signedFeed1,
+        provenance: { ...provenance098, tag: "v0.9.7" },
+        provenanceVerifier: okProvenance,
+        trustAnchors: [rootAnchor],
+        now,
+        custody: { offlineVaultPath: path.join(keysDir, "release", "release-2027-v1.enc.json"), passphrase: relPass },
+      }),
+    ).rejects.toThrow(/strictly greater than previousFeed/);
+
+    // Missing declared blockmap in artifactsDir MUST fail closed!
+    await expect(
+      signReleaseFeed({
+        unsignedFeed: {
+          ...unsignedFeed098,
+          channels: {
+            latest: {
+              version: "0.9.8",
+              artifacts: {
+                "win-x64:nsis": {
+                  ...unsignedFeed098.channels.latest.artifacts["win-x64:nsis"]!,
+                  blockmapSha256: "c".repeat(64),
+                },
+              },
+            },
+          },
+        },
+        expectedReleaseManifest: manifest098,
+        sha256SumsText: goodChecksums,
+        artifactsDir,
+        revocations: revRawBytes,
+        minFeedSequence: 1,
+        provenance: provenance098,
+        provenanceVerifier: okProvenance,
+        trustAnchors: [rootAnchor],
+        now,
+        custody: { offlineVaultPath: path.join(keysDir, "release", "release-2027-v1.enc.json"), passphrase: relPass },
+      }),
+    ).rejects.toThrow(/Declared blockmap .* is missing/);
+
+    // 7. Forged previousRevocations MUST fail closed; genuine revocations increments seq 1 -> 2!
     const prevRev = JSON.parse(readFileSync(path.join(keysDir, "revocations.json"), "utf8"));
+    await expect(
+      revokeSigningKey({
+        previousRevocations: {
+          ...prevRev,
+          signatures: { ed25519: "A".repeat(86) + "==", mldsa65: prevRev.signatures.mldsa65 },
+        },
+        issuerRootKeyId: "root-2027-v1",
+        keyIdToRevoke: "release-2027-v1",
+        reason: "key_compromise",
+        now,
+        trustAnchors: [rootAnchor],
+        custody: { offlineVaultPath: path.join(keysDir, "cold", "root-2027-v1.enc.json"), passphrase: coldPass },
+      }),
+    ).rejects.toThrow(/previousRevocations failed cryptographic verification/);
+
     const revoked = await revokeSigningKey({
       previousRevocations: prevRev,
       issuerRootKeyId: "root-2027-v1",
@@ -728,7 +865,15 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
         return { stdout: JSON.stringify({ object: { type: "tag", sha: "b".repeat(40) } }), stderr: "", exitCode: 0 };
       }
       if (cmd === "gh" && args[0] === "api" && args[1]?.includes("/git/tags/")) {
-        return { stdout: JSON.stringify({ object: { sha: commit }, verification: { verified: true } }), stderr: "", exitCode: 0 };
+        return {
+          stdout: JSON.stringify({
+            object: { sha: commit },
+            tagger: { name: "Release Maintainer", email: "release@example.com" },
+            verification: { verified: true },
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
       }
       if (cmd === "gh" && args[0] === "attestation" && args[1] === "verify") {
         return { stdout: JSON.stringify([{ commit }]), stderr: "", exitCode: 0 };
@@ -742,11 +887,45 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
         commit,
         tag: "v0.9.8",
         workflow: "ZarK/minnex.photos/.github/workflows/desktop-release.yml",
+        expectedTagSigner: "release@example.com",
       },
       artifactPaths: ["/tmp/a.exe", "/tmp/b.zip"],
       exec: mockExec,
     });
     expect(calls.filter((c) => c.cmd === "gh" && c.args[0] === "attestation")).toHaveLength(2);
+
+    // Wrong expectedTagSigner MUST fail closed.
+    await expect(
+      defaultVerifyReleaseProvenance({
+        provenance: {
+          repo: "ZarK/minnex.photos",
+          commit,
+          tag: "v0.9.8",
+          workflow: "ZarK/minnex.photos/.github/workflows/desktop-release.yml",
+          expectedTagSigner: "other@example.com",
+        },
+        artifactPaths: ["/tmp/a.exe"],
+        exec: mockExec,
+      }),
+    ).rejects.toThrow(/expected tag signer/);
+
+    // Empty stdout from gh attestation verify MUST fail closed!
+    const emptyAttExec: CustodyExecRunner = async (cmd, args) => {
+      if (cmd === "gh" && args[0] === "attestation") return { stdout: "", stderr: "", exitCode: 0 };
+      return mockExec(cmd, args);
+    };
+    await expect(
+      defaultVerifyReleaseProvenance({
+        provenance: {
+          repo: "ZarK/minnex.photos",
+          commit,
+          tag: "v0.9.8",
+          workflow: "ZarK/minnex.photos/.github/workflows/desktop-release.yml",
+        },
+        artifactPaths: ["/tmp/a.exe"],
+        exec: emptyAttExec,
+      }),
+    ).rejects.toThrow(/empty JSON output/);
 
     // Unverified tag MUST fail closed.
     const unverifiedTagExec: CustodyExecRunner = async (cmd, args) => {
@@ -1049,6 +1228,83 @@ describe("Out-of-band hybrid-PQC-verified Minnex.Node security hot-swap", () => 
         advisoryId: "MINNEX-SA-2027-002",
         securityRequiredVersion: "0.9.2",
       });
+
+      // 1c. Pending skipped migration + security MUST refuse automatic hot-swap while preserving pauseSurfaces!
+      let migrationDownloadCalls = 0;
+      const migPlusSecFeed = signUpdateFeed(
+        {
+          format: UPDATE_FEED_FORMAT,
+          app: "node",
+          feedSequence: 3,
+          publishedAt: "2027-02-01T00:00:00Z",
+          revocationsUrl: "https://minnex.app/updates/revocations.json",
+          channels: {
+            latest: {
+              version: "0.9.3",
+              artifacts: {
+                [`${target}:standalone-tarball`]: {
+                  filename: v092.archive,
+                  url: `https://minnex.app/updates/node/download/0.9.3/${v092.archive}`,
+                  sizeBytes: v092.bytes.length,
+                  sha256: v092.sha256,
+                },
+              },
+            },
+          },
+          releases: [
+            {
+              format: RELEASE_MANIFEST_FORMAT,
+              app: "node",
+              version: "0.9.2",
+              channel: "latest",
+              releasedAt: "2027-02-01T00:00:00Z",
+              category: "migration",
+              platforms: ["all"],
+              summary: "Migrates Node state store schema to v2.",
+              migration: {
+                fromSchemaVersions: { "node.sqlite": 1 },
+                toSchemaVersions: { "node.sqlite": 2 },
+                estimatedDurationSeconds: 10,
+                description: "Migrates Node state store tables to v2.",
+                downgradeSupported: false,
+              },
+              wireProtocolVersion: 2,
+            },
+            {
+              format: RELEASE_MANIFEST_FORMAT,
+              app: "node",
+              version: "0.9.3",
+              channel: "latest",
+              releasedAt: "2027-02-01T00:00:00Z",
+              category: "security",
+              platforms: ["all"],
+              summary: "Fixes peer framing validation in the local network gateway.",
+              security: { scope: "node", advisoryId: "MINNEX-SA-2027-003", pauseSurfaceUntilUpdated: true },
+              wireProtocolVersion: 2,
+            },
+          ],
+          signingCert: cert,
+        },
+        releasePair,
+      );
+      const skippedMigSec = await applyOutOfBandNodeSecurityUpdate({
+        services: servicesDir,
+        signedFeed: migPlusSecFeed,
+        revocations: validRevList,
+        trustAnchors: [rootAnchor],
+        now: febNow,
+        downloadArtifact: async () => {
+          migrationDownloadCalls += 1;
+          return v092.bytes;
+        },
+      });
+      expect(skippedMigSec).toMatchObject({
+        status: "skipped",
+        pauseSurfaces: ["node"],
+        advisoryId: "MINNEX-SA-2027-003",
+        securityRequiredVersion: "0.9.3",
+      });
+      expect(migrationDownloadCalls).toBe(0);
 
       // 2. Revoked signing key is rejected!
       const revList = signRevocationList(
