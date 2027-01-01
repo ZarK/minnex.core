@@ -51,6 +51,13 @@ dl.details dt { color: var(--muted); font-weight: 600; }
 dl.details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .code { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
 a { color: var(--accent); }
+.starting { min-height: calc(100vh - 80px); display: flex; flex-direction: column; justify-content: center; max-width: 440px; margin: 0 auto; }
+.starting h1 { font-size: 22px; font-weight: 600; margin: 0 0 14px; }
+.progress-track { position: relative; width: 100%; height: 4px; border-radius: 999px; background: var(--line); overflow: hidden; margin: 0 0 14px; }
+.progress-bar { position: absolute; inset: 0 auto 0 0; width: 38%; border-radius: 999px; background: var(--accent); animation: minnex-indeterminate 1.4s ease-in-out infinite; }
+@keyframes minnex-indeterminate { 0% { transform: translateX(-110%); } 100% { transform: translateX(360%); } }
+@media (prefers-reduced-motion: reduce) { .progress-bar { width: 100%; opacity: 0.45; animation: none; } }
+.starting-status { color: var(--muted); margin: 0; min-height: 1.5em; }
 `;
 
 function page(title: string, body: string, script: string): string {
@@ -65,9 +72,29 @@ function page(title: string, body: string, script: string): string {
 
 export const STARTING_URL = `${SHELL_SCHEME}://app/starting`;
 
-/** The page the window shows while the server starts. */
-export function startingPageHtml(productName: string): string {
-  return page(productName, `<h1>${escapeHtml(productName)}</h1><p class="muted">Starting...</p>`, "");
+/** Formats a service-install progress update into a calm, user-facing startup status line. */
+export function formatServicesProgressStatus(status: { step: string; index: number; total: number; app: string }): string {
+  const suffix = status.total > 1 && status.index >= 1 && status.index <= status.total ? ` (${status.index} of ${status.total})` : "";
+  return `Setting up local Minnex services${suffix}...`;
+}
+
+/** The page the window shows while services set up and the local server starts. */
+export function startingPageHtml(productName: string, initialStatus?: string): string {
+  const status = initialStatus ?? `Starting ${productName}...`;
+  const body = `
+<section class="starting" aria-busy="true">
+  <h1>${escapeHtml(productName)}</h1>
+  <div class="progress-track" role="progressbar" aria-label="${escapeHtml(status)}"><div class="progress-bar"></div></div>
+  <p id="status" class="starting-status" aria-live="polite">${escapeHtml(status)}</p>
+</section>`;
+  const script = `
+if (window.minnexShell && typeof window.minnexShell.onStartupStatus === 'function') {
+  window.minnexShell.onStartupStatus((text) => {
+    const el = document.getElementById('status');
+    if (el && typeof text === 'string') el.textContent = text;
+  });
+}`;
+  return page(productName, body, script);
 }
 
 export interface CrashInfo {

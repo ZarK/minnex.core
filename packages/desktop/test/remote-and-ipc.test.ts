@@ -557,6 +557,7 @@ describe("native folder chooser IPC and preload isolation", () => {
       const parsed = new URL(url);
       const exposed: Record<string, Record<string, unknown>> = {};
       const invoked: Array<{ channel: string; args: unknown[] }> = [];
+      const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
       const sandbox = {
         location: { protocol: parsed.protocol, hostname: parsed.hostname },
         require: (id: string) => {
@@ -572,12 +573,23 @@ describe("native folder chooser IPC and preload isolation", () => {
                 invoked.push({ channel, args });
                 return Promise.resolve("/chosen");
               },
+              on: (channel: string, handler: (...args: unknown[]) => void) => {
+                let set = listeners.get(channel);
+                if (!set) {
+                  set = new Set();
+                  listeners.set(channel, set);
+                }
+                set.add(handler);
+              },
+              removeListener: (channel: string, handler: (...args: unknown[]) => void) => {
+                listeners.get(channel)?.delete(handler);
+              },
             },
           };
         },
       };
       vm.runInNewContext(source, sandbox);
-      return { exposed, invoked };
+      return { exposed, invoked, listeners };
     };
 
     const local = runPreload("http://127.0.0.1:53124/");
@@ -594,6 +606,7 @@ describe("native folder chooser IPC and preload isolation", () => {
     expect(Object.keys(shellPage.exposed.minnexShell!).sort()).toEqual([
       "changeConnection",
       "chooseDataFolder",
+      "onStartupStatus",
       "openNotices",
       "quit",
       "resetDataFolder",
@@ -602,5 +615,14 @@ describe("native folder chooser IPC and preload isolation", () => {
       "tryAgain",
       "useLocalLibrary",
     ]);
+    const received: string[] = [];
+    const unsubscribe = (shellPage.exposed.minnexShell!.onStartupStatus as (cb: (text: string) => void) => () => void)((text) => received.push(text));
+    for (const fn of shellPage.listeners.get("minnex-shell:startup-status") ?? []) {
+      fn({ sender: "internal" }, "Setting up local Minnex services...");
+      fn({ sender: "internal" }, 123);
+    }
+    expect(received).toEqual(["Setting up local Minnex services..."]);
+    unsubscribe();
+    expect(shellPage.listeners.get("minnex-shell:startup-status")?.size ?? 0).toBe(0);
   });
 });

@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import { builderConfig, executableName } from "../src/builder.js";
 import { desktopProgram, findWindowsCsc, unixCliShim, windowsCliLauncherSource, writeCliShim } from "../src/cli-shim.js";
 import { checkSafeStorage, CookieKeyTimeoutError, cookieKeyFailureNeedsNewProcess, cookieName, isLaunchToken, setTokenCookie, tokenCookieDetails, type AsyncSafeStorage } from "../src/cookie.js";
 import { assertOutsideInstall, desktopUserDataPath, isInsideDirectory, packagedInstallDirectory } from "../src/home.js";
 import { buildIcns, buildIco } from "../src/icons.js";
-import { aboutPageHtml, crashPageHtml, escapeHtml, parseNotices } from "../src/pages.js";
+import { aboutPageHtml, crashPageHtml, escapeHtml, formatServicesProgressStatus, parseNotices, SHELL_CSP, startingPageHtml } from "../src/pages.js";
 import { createReadyLineReader, formatReadyLine, isAllowedAppUrl, isAllowedExternalUrl, parseReadyLine } from "../src/ready-line.js";
 import { FIRST_PARTY_MODULES, checkUpdateFiles, parseUpdateFile, updateChannelOf, updateFileName, assertPackedAppFiles, assertReleaseVersion, artifactPattern, extractAsar, extractRelease, isReleaseCandidate, listAsarFiles, mergeBuilderChecksums, nonRegistryPackages, normalizeLinuxArtifactNames, packageOfPath, parseReleaseTag, readPackageVersion, writeChecksums } from "../src/release.js";
 import { SMOKE_ENV, createSmokeRecorder, pageOutcome, smokeEventLine, smokeFolder } from "../src/smoke.js";
@@ -181,6 +182,53 @@ describe("pages", () => {
     expect(html).toContain('id="restart"');
   });
 
+  it("renders a CSP-compliant starting page with theme-matched progress bar and live status updates", () => {
+    const html = startingPageHtml("Minnex <Photos>");
+    expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${escapeHtml(SHELL_CSP)}">`);
+    expect(html).toContain("<h1>Minnex &lt;Photos&gt;</h1>");
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('class="progress-bar"');
+    expect(html).toContain('id="status"');
+    expect(html).toContain("Starting Minnex &lt;Photos&gt;...");
+    expect(html).not.toContain("<Photos>");
+    expect(html).toContain("window.minnexShell.onStartupStatus");
+    expect(html).toContain("el.textContent = text");
+    expect(html).not.toContain("innerHTML");
+
+    // Execute the inline script in a minimal DOM sandbox to verify live #status updates.
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    let statusListener: ((text: string) => void) | undefined;
+    const statusEl = { textContent: "Starting Minnex <Photos>..." };
+    vm.runInNewContext(scriptMatch![1]!, {
+      window: {
+        minnexShell: {
+          onStartupStatus: (cb: (text: string) => void) => {
+            statusListener = cb;
+          },
+        },
+      },
+      document: {
+        getElementById: (id: string) => (id === "status" ? statusEl : null),
+      },
+    });
+    expect(statusListener).toBeTypeOf("function");
+    statusListener!("Setting up local Minnex services (1 of 2)...");
+    expect(statusEl.textContent).toBe("Setting up local Minnex services (1 of 2)...");
+    statusListener!("Starting Minnex Photos...");
+    expect(statusEl.textContent).toBe("Starting Minnex Photos...");
+
+    const custom = startingPageHtml("Minnex Photos", "Setting up local Minnex services (1 of 2)...");
+    expect(custom).toContain("Setting up local Minnex services (1 of 2)...");
+    const xss = startingPageHtml("Minnex Photos", '<img src=x onerror="alert(1)">');
+    expect(xss).not.toContain("<img src=x");
+    expect(xss).toContain("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
+
+    expect(formatServicesProgressStatus({ step: "extracting", index: 1, total: 1, app: "node" })).toBe("Setting up local Minnex services...");
+    expect(formatServicesProgressStatus({ step: "extracting", index: 1, total: 2, app: "node" })).toBe("Setting up local Minnex services (1 of 2)...");
+    expect(formatServicesProgressStatus({ step: "installing", index: 2, total: 2, app: "user" })).toBe("Setting up local Minnex services (2 of 2)...");
+  });
+
   it("reads notices.json and lists every component in About", () => {
     const notices = parseNotices(
       JSON.stringify({
@@ -297,7 +345,17 @@ describe("builder config", () => {
     expect(config.appId).toBe("app.minnex.photos");
     expect(config.files).toEqual(["main.mjs", "!**/*.map"]);
     expect(config.publish).toBeNull();
-    expect(config.nsis).toMatchObject({ oneClick: false, perMachine: false, allowElevation: false, deleteAppDataOnUninstall: false, shortcutName: "Minnex Photos" });
+    expect(config.nsis).toMatchObject({
+      oneClick: true,
+      perMachine: false,
+      allowElevation: false,
+      runAfterFinish: true,
+      deleteAppDataOnUninstall: false,
+      createDesktopShortcut: true,
+      createStartMenuShortcut: true,
+      shortcutName: "Minnex Photos",
+    });
+    expect(config.nsis.allowToChangeInstallationDirectory).toBeUndefined();
     expect(String(config.nsis.include)).toMatch(/installer\.nsh$/);
     expect(config.win.executableName).toBe("MinnexPhotos");
     expect(config.win.target).toEqual([{ target: "nsis", arch: ["x64", "arm64"] }]);

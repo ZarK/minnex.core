@@ -28,6 +28,7 @@ import {
   STARTING_URL,
   aboutPageHtml,
   crashPageHtml,
+  formatServicesProgressStatus,
   missingFolderPageHtml,
   parseNotices,
   reconnectPageHtml,
@@ -301,6 +302,7 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
   let missingFolderHtml = "";
   let reconnectHtml = "";
   let aboutHtml = "";
+  let startupStatus = `Starting ${productName}...`;
   let shuttingDown = false;
   let quitReady = false;
   let launching: Promise<void> | null = null;
@@ -373,6 +375,7 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
       mode = "local";
       reconnectHtml = "";
       emit({ type: "connection-mode-changed", mode: "local" });
+      setStartupStatus(`Starting ${productName}...`);
       if (mainWindow && !mainWindow.isDestroyed()) {
         await mainWindow.loadURL(STARTING_URL).catch(() => undefined);
       }
@@ -449,6 +452,13 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
   });
 
   const isShellPage = (url: string | undefined) => typeof url === "string" && url.startsWith(`${SHELL_SCHEME}://app/`);
+
+  function setStartupStatus(text: string): void {
+    startupStatus = text;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === STARTING_URL) {
+      mainWindow.webContents.send("minnex-shell:startup-status", text);
+    }
+  }
 
   function createMainWindow(): BrowserWindow {
     const w = options.window ?? {};
@@ -664,6 +674,7 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
         log("Stopping the server for a restart.");
         await previous.stop();
       }
+      setStartupStatus(`Starting ${productName}...`);
       if (mainWindow && !mainWindow.isDestroyed()) await mainWindow.loadURL(STARTING_URL).catch(() => undefined);
       try {
         await launch();
@@ -833,13 +844,24 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
     if (options.services === false) return;
     const resources = options.services?.resources ?? (packaged ? process.resourcesPath : null);
     if (!resources) return;
+    let showedServiceProgress = false;
     try {
-      const result = await installServices({ resources, client: servicesClient(options), log: (line) => log(`services: ${line}`) });
+      const result = await installServices({
+        resources,
+        client: servicesClient(options),
+        log: (line) => log(`services: ${line}`),
+        onProgress: (progress) => {
+          showedServiceProgress = true;
+          setStartupStatus(formatServicesProgressStatus(progress));
+        },
+      });
       if (result) emit({ type: "services-installed", result });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       log(`services: the shared services could not be installed: ${message}`);
       emit({ type: "services-failed", error: message });
+    } finally {
+      if (showedServiceProgress) setStartupStatus(`Starting ${productName}...`);
     }
   }
 
@@ -882,7 +904,7 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
               : pathname === "/about"
                 ? aboutHtml
                 : pathname === "/starting"
-                  ? startingPageHtml(productName)
+                  ? startingPageHtml(productName, startupStatus)
                   : "";
       if (!html) return new Response("Not found", { status: 404 });
       return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": SHELL_CSP } });
