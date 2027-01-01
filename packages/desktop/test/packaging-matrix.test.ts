@@ -30,6 +30,7 @@ import {
   parseBuildArch,
   parseDesktopTarget,
   prepareNsisFastExtractOverride,
+  resolveAppBuilderNsisDir,
   rewriteLinuxFpmOptions,
   rewriteNsisExtractAppPackage,
 } from "../src/builder.js";
@@ -246,9 +247,7 @@ describe("zero-space installation paths", () => {
   });
 
   it("rewrites app-builder-lib extractAppPackage.nsh to single-pass direct extraction with live progress and injects fast-extract options", () => {
-    const req = createRequire(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello", "package.json"));
-    const appBuilderPkg = req.resolve("app-builder-lib/package.json");
-    const nsisIncludeDir = path.join(path.dirname(appBuilderPkg), "templates", "nsis", "include");
+    const nsisIncludeDir = path.join(resolveAppBuilderNsisDir(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello")), "include");
     const rawExtract = readFileSync(path.join(nsisIncludeDir, "extractAppPackage.nsh"), "utf8");
     expect(rawExtract).toContain("$PLUGINSDIR\\7z-out");
     expect(rawExtract).toContain("CopyFiles /SILENT");
@@ -294,15 +293,14 @@ describe("zero-space installation paths", () => {
 
   it("aligns NSIS one-click and assisted hooks with electron-builder templates, preserves error-level 2 on real uninstall failure, and rejects invalid install folders", () => {
     const script = nsisInstallerScript({ app: "photos" });
+    expect(script).not.toContain("\r");
 
     // Strict stack-based check over every !macro, Function, preprocessor conditional, and LogicLib branch
     // (including ${AndIf}, ${AndIfNot}, ${ElseIf}, and ${Else}).
     assertBalancedNsisBlocks(script);
 
     // Verify exact hook integration points against installed app-builder-lib NSIS templates.
-    const req = createRequire(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello", "package.json"));
-    const appBuilderPkg = req.resolve("app-builder-lib/package.json");
-    const nsisTemplatesDir = path.join(path.dirname(appBuilderPkg), "templates", "nsis");
+    const nsisTemplatesDir = resolveAppBuilderNsisDir(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello"));
     const installerNsi = readFileSync(path.join(nsisTemplatesDir, "installer.nsi"), "utf8");
     const oneClick = readFileSync(path.join(nsisTemplatesDir, "oneClick.nsh"), "utf8");
     const installSection = readFileSync(path.join(nsisTemplatesDir, "installSection.nsh"), "utf8");
@@ -409,9 +407,7 @@ describe("zero-space installation paths", () => {
     () => {
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), "minnex-nsis-wx-"));
       try {
-        const req = createRequire(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello", "package.json"));
-        const appBuilderPkg = req.resolve("app-builder-lib/package.json");
-        const nsisIncludeDir = path.join(path.dirname(appBuilderPkg), "templates", "nsis", "include");
+        const nsisIncludeDir = path.join(resolveAppBuilderNsisDir(path.join(REPO_ROOT, "packages", "desktop", "examples", "hello")), "include");
 
         const generatedInclude = path.join(tmpDir, "minnex-installer.nsh");
         writeFileSync(generatedInclude, nsisInstallerScript({ app: "photos" }), "utf8");

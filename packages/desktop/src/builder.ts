@@ -1,4 +1,5 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP_FOLDERS, type AppId } from "@tjalve/minnex-storage";
@@ -302,9 +303,26 @@ export function installPaths(
 /** Returns the per-app NSIS include script defining the zero-space install folder. */
 export function nsisInstallerScript(options: Pick<BuilderOptions, "app" | "installFolder">): string {
   const folder = appFolderName(options);
-  const template = readFileSync(desktopAsset(SERVICES_NSIS_INCLUDE), "utf8");
+  const template = readFileSync(desktopAsset(SERVICES_NSIS_INCLUDE), "utf8").replaceAll("\r\n", "\n");
   const header = ["!define", "MINNEX_INSTALL_FOLDER", `"${folder}"`].join(" ");
   return `${header}\n\n${template}`;
+}
+
+/**
+ * Resolves `app-builder-lib/templates/nsis` from a project that depends on `electron-builder`
+ * (works under strict pnpm isolation where `app-builder-lib` is not hoisted into the project's
+ * own `node_modules`).
+ */
+export function resolveAppBuilderNsisDir(projectDir: string): string {
+  const projectRequire = createRequire(path.resolve(projectDir, "package.json"));
+  let appBuilderPkg: string;
+  try {
+    const electronBuilderPkg = projectRequire.resolve("electron-builder/package.json");
+    appBuilderPkg = createRequire(electronBuilderPkg).resolve("app-builder-lib/package.json");
+  } catch {
+    appBuilderPkg = projectRequire.resolve("app-builder-lib/package.json");
+  }
+  return path.join(path.dirname(appBuilderPkg), "templates", "nsis");
 }
 
 const NSIS_EXTRACT_USING_7ZA_BLOCK = /^!macro\s+extractUsing7za\s+FILE\r?\n[\s\S]*?^!macroend\r?$/m;
@@ -429,6 +447,7 @@ export function applyNsisFastExtractOptions(
 function renderLinuxAsset(assetName: string, options: Pick<BuilderOptions, "app" | "linuxExecutableName">): string {
   const paths = installPaths(options);
   return readFileSync(desktopAsset(assetName), "utf8")
+    .replaceAll("\r\n", "\n")
     .replaceAll("@@INSTALL_DIR@@", paths.linuxInstallDir)
     .replaceAll("@@EXECUTABLE@@", paths.linuxExecutable)
     .replaceAll("@@SYMLINK@@", paths.linuxSymlink);

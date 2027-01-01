@@ -25,6 +25,7 @@ export {
   parseBuildArch,
   parseDesktopTarget,
   prepareNsisFastExtractOverride,
+  resolveAppBuilderNsisDir,
   rewriteLinuxFpmOptions,
   rewriteNsisExtractAppPackage,
   zeroSpaceAppName,

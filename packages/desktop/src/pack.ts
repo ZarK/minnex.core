@@ -16,6 +16,7 @@ import {
   parseBuildArch,
   parseDesktopTarget,
   prepareNsisFastExtractOverride,
+  resolveAppBuilderNsisDir,
   rewriteLinuxFpmOptions,
   type BuildArch,
   type BuilderOptions,
@@ -262,8 +263,7 @@ export async function pack(options: PackOptions): Promise<PackResult> {
 
   let nsisFastExtractDir: string | undefined;
   if (process.platform === "win32") {
-    const appBuilderPkg = require.resolve("app-builder-lib/package.json");
-    const appBuilderNsisIncludeDir = path.join(path.dirname(appBuilderPkg), "templates", "nsis", "include");
+    const appBuilderNsisIncludeDir = path.join(resolveAppBuilderNsisDir(projectDir), "include");
     const overrideOut = path.join(buildDir, "nsis-override");
     rmSync(overrideOut, { recursive: true, force: true });
     nsisFastExtractDir = prepareNsisFastExtractOverride(appBuilderNsisIncludeDir, overrideOut).dir;

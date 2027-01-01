@@ -141,14 +141,19 @@ describe("services.json and staging", () => {
     const pinsFile = path.join(root, "services.json");
     pinServices({ from: payloads, file: pinsFile });
 
-    // Simulate pack.ts signing hook: stage unpacked, sign binary in place, then repack into archive mode.
+    // Simulate pack.ts signing hook: stage unpacked, sign binary in place, add a long >100-char nested file
+    // (verifying POSIX PAX path headers), then repack into archive mode across a wall-clock tick.
     const signWork = path.join(root, "sign-work");
     const unpackedBundle = stageServices({ pins: pinsFile, from: payloads, target: "win-x64", out: signWork, mode: "unpacked" });
     writeFileSync(path.join(signWork, "node", "minnex-node.exe"), "node 0.1.0 [signed]");
+    const longRelDir = path.join("nested", "deeply-nested-segment-alpha", "deeply-nested-segment-beta", "deeply-nested-segment-gamma");
+    mkdirSync(path.join(signWork, "node", longRelDir), { recursive: true });
+    writeFileSync(path.join(signWork, "node", longRelDir, "payload-manifest-entry.txt"), "long-path-ok");
 
     const repacked1 = path.join(root, "repacked-1", "services");
     const repacked2 = path.join(root, "repacked-2", "services");
     const bundle1 = repackStagedServices({ unpackedDir: signWork, out: repacked1, bundle: unpackedBundle });
+    await new Promise((r) => setTimeout(r, 1100));
     const bundle2 = repackStagedServices({ unpackedDir: signWork, out: repacked2, bundle: unpackedBundle });
 
     expect(readdirSync(repacked1).sort()).toEqual([
@@ -168,6 +173,7 @@ describe("services.json and staging", () => {
     });
     expect(installed!.copies.map((c) => `${c.app} ${c.action}`)).toEqual(["node installed", "user installed"]);
     expect(readFileSync(path.join(services, "node", "minnex-node.exe"), "utf8")).toBe("node 0.1.0 [signed]");
+    expect(readFileSync(path.join(services, "node", longRelDir, "payload-manifest-entry.txt"), "utf8")).toBe("long-path-ok");
   });
 
   it("refuses an archive whose SHA-256 is not the pinned one", () => {

@@ -1,9 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { compareVersions, isVersion, probe, sendRequest, servicesFolder, SERVICE_MANIFEST_FORMAT, endpointOf } from "@tjalve/minnex-node-client";
 import { minnexPaths, minnexRoot, processCanHaveWrittenSync } from "@tjalve/minnex-storage";
 import { isInsideDirectory } from "./home.js";
@@ -257,26 +258,135 @@ export function stageServices(options: StageServicesOptions): ServicesBundle {
   return bundle;
 }
 
-const DETERMINISTIC_MTIME = new Date("2020-01-01T00:00:00.000Z");
+const DETERMINISTIC_MTIME_SEC = 1577836800; // 2020-01-01T00:00:00.000Z
 
-function copyDeterministicTree(src: string, dst: string): void {
-  mkdirSync(dst, { recursive: true });
-  for (const entry of readdirSync(src).sort()) {
-    const s = path.join(src, entry);
-    const d = path.join(dst, entry);
-    const stat = lstatSync(s);
-    if (stat.isSymbolicLink()) throw new Error(`${s} is a link. A service copy has no links.`);
-    if (stat.isDirectory()) {
-      copyDeterministicTree(s, d);
-    } else if (stat.isFile()) {
-      copyFileSync(s, d);
-      if (process.platform !== "win32") chmodSync(d, stat.mode & 0o777);
-      utimesSync(d, DETERMINISTIC_MTIME, DETERMINISTIC_MTIME);
-    } else {
-      throw new Error(`${s} is not a file or a folder.`);
-    }
+function tarOctal(value: number, width: number): string {
+  const oct = Math.floor(value).toString(8);
+  if (oct.length >= width) {
+    throw new Error(`Tar header numeric field overflow: ${value} does not fit in ${width - 1} octal digits.`);
   }
-  utimesSync(dst, DETERMINISTIC_MTIME, DETERMINISTIC_MTIME);
+  return oct.padStart(width - 1, "0") + "\0";
+}
+
+function buildTarHeader(fields: {
+  name: string;
+  mode: number;
+  size: number;
+  mtime: number;
+  typeflag: "0" | "5" | "x";
+}): Buffer {
+  const header = Buffer.alloc(512, 0);
+  const nameBuf = Buffer.from(fields.name, "utf8");
+  if (nameBuf.length > 100) {
+    throw new Error(`USTAR header name exceeds 100 bytes: ${fields.name}`);
+  }
+  nameBuf.copy(header, 0);
+  header.write(tarOctal(fields.mode, 8), 100, 8, "ascii");
+  header.write(tarOctal(0, 8), 108, 8, "ascii"); // uid
+  header.write(tarOctal(0, 8), 116, 8, "ascii"); // gid
+  header.write(tarOctal(fields.size, 12), 124, 12, "ascii");
+  header.write(tarOctal(fields.mtime, 12), 136, 12, "ascii");
+  header.fill(0x20, 148, 156); // checksum placeholder spaces
+  header.write(fields.typeflag, 156, 1, "ascii");
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+  header.write(tarOctal(0, 8), 329, 8, "ascii"); // devmajor
+  header.write(tarOctal(0, 8), 337, 8, "ascii"); // devminor
+
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) checksum += header[i]!;
+  header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+  return header;
+}
+
+function buildPaxPathPayload(entryPath: string): Buffer {
+  const suffix = ` path=${entryPath}\n`;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  let total = suffixBytes + 1;
+  while (true) {
+    const next = Buffer.byteLength(String(total), "ascii") + suffixBytes;
+    if (next === total) break;
+    total = next;
+  }
+  return Buffer.from(`${total}${suffix}`, "utf8");
+}
+
+function padTarBlock(data: Buffer): Buffer {
+  const rem = data.length % 512;
+  return rem === 0 ? data : Buffer.concat([data, Buffer.alloc(512 - rem, 0)]);
+}
+
+function isPureAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+function writeDeterministicTarGz(sourceFolder: string, topName: string, outArchive: string): void {
+  const chunks: Buffer[] = [];
+  const pushEntry = (archivePath: string, typeflag: "0" | "5", mode: number, content?: Buffer) => {
+    const pathBytes = Buffer.byteLength(archivePath, "utf8");
+    const needsPax = pathBytes > 100 || !isPureAscii(archivePath);
+    let ustarName = archivePath;
+    if (needsPax) {
+      const paxPayload = buildPaxPathPayload(archivePath);
+      const paxKey = createHash("sha256").update(archivePath, "utf8").digest("hex").slice(0, 24);
+      chunks.push(
+        buildTarHeader({
+          name: `PaxHeaders/${paxKey}`,
+          mode: 0o644,
+          size: paxPayload.length,
+          mtime: DETERMINISTIC_MTIME_SEC,
+          typeflag: "x",
+        }),
+      );
+      chunks.push(padTarBlock(paxPayload));
+      const suffix = typeflag === "5" ? "/" : "";
+      const safeFallback = archivePath.replace(/[^\x20-\x7e]/g, "_").replace(/\/+$/, "");
+      const maxPrefix = 100 - 1 - paxKey.length - suffix.length;
+      ustarName =
+        safeFallback.length + suffix.length <= 100
+          ? `${safeFallback}${suffix}`
+          : `${safeFallback.slice(0, maxPrefix)}_${paxKey}${suffix}`;
+    }
+    const size = content?.length ?? 0;
+    chunks.push(buildTarHeader({ name: ustarName, mode, size, mtime: DETERMINISTIC_MTIME_SEC, typeflag }));
+    if (content && content.length > 0) {
+      chunks.push(padTarBlock(content));
+    }
+  };
+
+  pushEntry(`${topName}/`, "5", 0o755);
+  const walk = (dir: string, relPrefix: string) => {
+    const entries = readdirSync(dir).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const entry of entries) {
+      const full = path.join(dir, entry);
+      const stat = lstatSync(full);
+      if (stat.isSymbolicLink()) throw new Error(`${full} is a link. A service copy has no links.`);
+      const rel = `${relPrefix}/${entry}`;
+      if (stat.isDirectory()) {
+        pushEntry(`${rel}/`, "5", 0o755);
+        walk(full, rel);
+      } else if (stat.isFile()) {
+        const mode = process.platform !== "win32" && (stat.mode & 0o111) !== 0 ? 0o755 : 0o644;
+        pushEntry(rel, "0", mode, readFileSync(full));
+      } else {
+        throw new Error(`${full} is not a file or a folder.`);
+      }
+    }
+  };
+  walk(sourceFolder, topName);
+  chunks.push(Buffer.alloc(1024, 0));
+
+  const gz = gzipSync(Buffer.concat(chunks));
+  // Normalize RFC 1952 gzip header MTIME (bytes 4..7 = 0) and OS byte (byte 9 = 3, Unix)
+  // so identical inputs produce byte-for-byte identical archives across Windows, macOS, and Linux.
+  if (gz.length >= 10 && gz[0] === 0x1f && gz[1] === 0x8b) {
+    gz.writeUInt32LE(0, 4);
+    gz[9] = 3;
+  }
+  writeFileSync(outArchive, gz);
 }
 
 /**
@@ -301,23 +411,8 @@ export function repackStagedServices(options: {
     const files = walkNoLinks(sourceFolder);
     readServiceManifest(sourceFolder, app, service.version);
     const topName = service.archive.slice(0, -".tar.gz".length);
-    const work = path.join(options.out, `.repack-${app}`);
-    const stagedTop = path.join(work, topName);
     const outArchive = path.join(options.out, service.archive);
-    mkdirSync(work, { recursive: true });
-    try {
-      copyDeterministicTree(sourceFolder, stagedTop);
-      const result = spawnSync(tarProgram(), ["-czf", outArchive, "-C", work, topName], {
-        stdio: ["ignore", "ignore", "pipe"],
-        encoding: "utf8",
-        env: { ...process.env, COPYFILE_DISABLE: "1", GZIP: "-n", TZ: "UTC" },
-      });
-      if (result.status !== 0) {
-        throw new Error(`${service.archive} could not be repacked: ${result.error?.message ?? result.stderr}`);
-      }
-    } finally {
-      if (existsSync(work)) rmSync(work, { recursive: true, force: true });
-    }
+    writeDeterministicTarGz(sourceFolder, topName, outArchive);
     const sha256 = sha256File(outArchive);
     nextBundle.services[app] = { version: service.version, archive: service.archive, sha256 };
     log(`Repacked signed service ${app} ${service.version} for ${options.bundle.target}: ${service.archive}, SHA-256 ${sha256}, ${files} files`);
