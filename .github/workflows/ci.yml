@@ -27,6 +27,7 @@ jobs:
       build: pnpm build
       typecheck: pnpm typecheck
       test: pnpm test
+      dep-check: true
 
   desktop-linux:
     # The desktop shell on Linux: the AppImage and the deb of the example app, built, installed, started and checked.
