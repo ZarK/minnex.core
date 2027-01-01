@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { AppLockedError, acquireAppLock, type AppLock, type AppLockOptions } from "./lock.js";
 import {
+  MIGRATION_JOURNAL_FILENAME,
   MIGRATION_JOURNAL_FORMAT,
   SNAPSHOT_MANIFEST_FORMAT,
   deleteMigrationJournal,
@@ -246,6 +247,10 @@ export interface RestoreMigrationSnapshotOptions {
   snapshotDir: string;
   /** Optional storage contract overriding or supplementing `manifest.contract` for whole-state rollback cleanup. */
   contract?: StorageContract;
+  /** Optional state directory path so control files (journal, locks) are never deleted when stateDir coincides with or sits under dataDir. */
+  stateDir?: string;
+  /** Optional logs directory path so rollback logs are never deleted when logsDir coincides with or sits under dataDir. */
+  logsDir?: string;
   verifySqliteDatabase?: SqliteVerifyFn;
   onFailpoint?: FailpointHook;
   forceStreamingFallback?: boolean;
@@ -316,6 +321,8 @@ export interface RecoverPendingMigrationOptions {
   paths: Pick<MinnexPaths, "data" | "state" | "logs">;
   /** Optional storage contract overriding or supplementing `manifest.contract` for whole-state rollback cleanup. */
   contract?: StorageContract;
+  /** Optional currently booting app version; when it differs from a `rolled_back` journal's `toVersion`, the superseded journal is cleared cleanly instead of incrementing bootFailureCount. */
+  currentAppVersion?: string;
   verifySqliteDatabase?: SqliteVerifyFn;
   onFailpoint?: FailpointHook;
   forceStreamingFallback?: boolean;
@@ -964,19 +971,81 @@ function isDeclaredSqliteSidecar(relativePath: string, sqlitePaths: ReadonlySet<
   return false;
 }
 
+interface ProtectedControlDirs {
+  stateDir?: string;
+  logsDir?: string;
+}
+
+function buildProtectedControlMatcher(
+  absDataDir: string,
+  protectedDirs?: ProtectedControlDirs,
+): { isProtectedFile(rel: string): boolean; isProtectedDir(rel: string): boolean } {
+  const protectedSubtrees: string[] = [];
+  const protectedAncestorDirs = new Set<string>();
+  let stateSameAsData = false;
+  let logsSameAsData = false;
+
+  const registerDir = (dirPath: string | undefined, kind: "state" | "logs") => {
+    if (!dirPath) return;
+    const absTarget = path.resolve(dirPath);
+    const relRaw = path.relative(absDataDir, absTarget);
+    if (relRaw === "") {
+      if (kind === "state") stateSameAsData = true;
+      else logsSameAsData = true;
+      return;
+    }
+    if (relRaw.startsWith("..") || path.isAbsolute(relRaw)) return;
+    const relPosix = relRaw.replace(/\\/g, "/");
+    protectedSubtrees.push(relPosix);
+    const parts = relPosix.split("/");
+    for (let len = 1; len <= parts.length; len++) {
+      protectedAncestorDirs.add(parts.slice(0, len).join("/"));
+    }
+  };
+
+  registerDir(protectedDirs?.stateDir, "state");
+  registerDir(protectedDirs?.logsDir, "logs");
+
+  const isInProtectedSubtree = (rel: string): boolean =>
+    protectedSubtrees.some((prefix) => rel === prefix || rel.startsWith(`${prefix}/`));
+
+  const isReservedControlFile = (rel: string): boolean =>
+    rel === MIGRATION_JOURNAL_FILENAME ||
+    rel.startsWith(`${MIGRATION_JOURNAL_FILENAME}.`) ||
+    rel === "migration.lock";
+
+  const isProtectedFile = (rel: string): boolean => {
+    if (isReservedControlFile(rel)) return true;
+    if (isInProtectedSubtree(rel)) return true;
+    if (stateSameAsData && /^locks\/[0-9a-f]{16}\.lock(?:\.stale-.*)?$/.test(rel)) return true;
+    if (logsSameAsData && /^migration-rollback-.*\.log$/.test(rel)) return true;
+    return false;
+  };
+
+  const isProtectedDir = (rel: string): boolean => {
+    if (protectedAncestorDirs.has(rel) || isInProtectedSubtree(rel)) return true;
+    if (stateSameAsData && rel === "locks") return true;
+    return false;
+  };
+
+  return { isProtectedFile, isProtectedDir };
+}
+
 /**
  * Captures the complete non-excluded file and directory inventory of `dataDir` at snapshot time
- * (excluding `.backups/**`, symlinks, `contract.excludeGlobs`, and declared SQLite sidecars).
+ * (excluding `.backups/**`, symlinks, `contract.excludeGlobs`, reserved migration control files, and declared SQLite sidecars).
  * Preserves pre-existing empty directories and pre-existing non-backed-up files while allowing
  * whole-state rollback to remove every file/directory created anywhere inside `dataDir` by a failed migration.
  */
 async function capturePreMigrationInventory(
   dataDir: string,
   contract: StorageContract,
+  protectedDirs?: ProtectedControlDirs,
 ): Promise<SnapshotPreMigrationInventory> {
   const validated = parseStorageContract(contract);
   const sqliteSet = new Set(validated.sqliteDatabases.map((db) => db.path));
   const absDataDir = path.resolve(dataDir);
+  const control = buildProtectedControlMatcher(absDataDir, protectedDirs);
   const files: string[] = [];
   const dirs: string[] = [];
 
@@ -995,10 +1064,12 @@ async function capturePreMigrationInventory(
       if (rel === ".backups" || rel.startsWith(".backups/")) continue;
       const abs = path.join(absDir, entry.name);
       if (entry.isDirectory()) {
+        if (control.isProtectedDir(rel)) continue;
         if (validated.excludeGlobs.some((g) => matchRelativeGlob(rel, g) || matchRelativeGlob(`${rel}/`, g))) continue;
         dirs.push(rel);
         await walk(abs, rel);
       } else if (entry.isFile()) {
+        if (control.isProtectedFile(rel)) continue;
         if (isDeclaredSqliteSidecar(rel, sqliteSet)) continue;
         if (validated.excludeGlobs.some((g) => matchRelativeGlob(rel, g))) continue;
         files.push(rel);
@@ -1018,8 +1089,10 @@ async function removeExtraneousFromInventory(
   contract: StorageContract | undefined,
   manifest: SnapshotManifest,
   ops: MigrationFsOps,
+  protectedDirs?: ProtectedControlDirs,
 ): Promise<void> {
   const absDataDir = path.resolve(dataDir);
+  const control = buildProtectedControlMatcher(absDataDir, protectedDirs);
   const validated = contract ? parseStorageContract(contract) : undefined;
   const excludeGlobs = validated?.excludeGlobs ?? [".backups/**"];
   const sqliteSet = new Set<string>(validated?.sqliteDatabases.map((db) => db.path) ?? []);
@@ -1059,12 +1132,14 @@ async function removeExtraneousFromInventory(
       if (rel === ".backups" || rel.startsWith(".backups/")) continue;
       const abs = path.join(absDir, entry.name);
       if (entry.isDirectory()) {
+        if (control.isProtectedDir(rel)) continue;
         if (excludeGlobs.some((g) => matchRelativeGlob(rel, g) || matchRelativeGlob(`${rel}/`, g))) continue;
         await walk(abs, rel);
         if (!allowedDirs.has(rel)) {
           extraneousDirs.push({ rel, abs });
         }
       } else if (entry.isFile()) {
+        if (control.isProtectedFile(rel)) continue;
         if (isDeclaredSqliteSidecar(rel, sqliteSet)) {
           await ops.rm(abs, { force: true }).catch(() => undefined);
           continue;
@@ -1111,9 +1186,11 @@ async function removeExtraneousManagedEntries(
   contract: StorageContract,
   manifest: SnapshotManifest,
   ops: MigrationFsOps,
+  protectedDirs?: ProtectedControlDirs,
 ): Promise<void> {
   const validated = parseStorageContract(contract);
   const absDataDir = path.resolve(dataDir);
+  const control = buildProtectedControlMatcher(absDataDir, protectedDirs);
 
   // Clean sidecars of every declared SQLite DB (including any newly created by the failed migration).
   for (const dbEntry of validated.sqliteDatabases) {
@@ -1136,6 +1213,7 @@ async function removeExtraneousManagedEntries(
 
   for (const target of currentTargets) {
     if (manifestFileSet.has(target.relativePath)) continue;
+    if (control.isProtectedFile(target.relativePath)) continue;
     if (target.kind === "sqlite") {
       await removeSqliteSidecars(target.absolutePath, ops).catch(() => undefined);
     }
@@ -1161,6 +1239,7 @@ async function removeExtraneousManagedEntries(
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
       const rel = relPrefix.length === 0 ? entry.name : `${relPrefix}/${entry.name}`;
       if (rel === ".backups" || rel.startsWith(".backups/")) continue;
+      if (control.isProtectedDir(rel)) continue;
       if (validated.excludeGlobs.some((g) => matchRelativeGlob(rel, g) || matchRelativeGlob(`${rel}/`, g))) continue;
       const abs = path.join(absDir, entry.name);
       allSubdirs.push({ rel, abs });
@@ -1339,6 +1418,8 @@ async function executeSnapshotPhasesBCD(params: {
   progressIntervalMs: number;
   ops: MigrationFsOps;
   now: Date;
+  stateDir?: string;
+  logsDir?: string;
 }): Promise<InternalSnapshotBuildResult> {
   const {
     app,
@@ -1358,6 +1439,8 @@ async function executeSnapshotPhasesBCD(params: {
     progressIntervalMs,
     ops,
     now,
+    stateDir,
+    logsDir,
   } = params;
 
   const backupsDir = migrationBackupsDir(dataDir);
@@ -1389,7 +1472,7 @@ async function executeSnapshotPhasesBCD(params: {
 
   const stagedSubdirs = new Set<string>([stagingDir]);
   const manifestFiles: SnapshotManifestFile[] = [];
-  const preMigrationInventory = await capturePreMigrationInventory(dataDir, contract);
+  const preMigrationInventory = await capturePreMigrationInventory(dataDir, contract, { stateDir, logsDir });
 
   try {
     for (let i = 0; i < targets.length; i++) {
@@ -1724,12 +1807,20 @@ export async function restoreMigrationSnapshot(
   await sweepTxRestoreDirectory(backupsDir, ops).catch(() => undefined);
 
   // Whole-state rollback: delete every newly created file and directory absent from preMigrationInventory
-  // (preserving pre-existing empty directories and untouched pre-existing non-backed-up files).
+  // (preserving pre-existing empty directories, untouched pre-existing non-backed-up files, and control files).
   // Falls back to contract-based managed cleanup for legacy manifests without preMigrationInventory.
+  const protectedDirs: ProtectedControlDirs = { stateDir: options.stateDir, logsDir: options.logsDir };
   if (manifest.preMigrationInventory !== undefined) {
-    await removeExtraneousFromInventory(options.dataDir, manifest.preMigrationInventory, effectiveContract, manifest, ops);
+    await removeExtraneousFromInventory(
+      options.dataDir,
+      manifest.preMigrationInventory,
+      effectiveContract,
+      manifest,
+      ops,
+      protectedDirs,
+    );
   } else if (effectiveContract !== undefined) {
-    await removeExtraneousManagedEntries(options.dataDir, effectiveContract, manifest, ops);
+    await removeExtraneousManagedEntries(options.dataDir, effectiveContract, manifest, ops, protectedDirs);
   }
 
   for (let i = 0; i < manifest.files.length; i++) {
@@ -1939,34 +2030,41 @@ export async function runGuardedMigration(options: RunGuardedMigrationOptions): 
     assertNotCancelled(options.signal);
 
     // Never overwrite an active uncommitted migration journal; recover it first.
+    // Exception: if a prior `rolled_back` journal belongs to an older/different `toVersion`
+    // (for example failed 0.9.8 followed by fixed 0.9.9), clear the superseded journal so the
+    // new target version starts a clean guarded migration instead of escalating the old version's bootFailureCount.
     const existingJournal = await readMigrationJournal(journalFile);
     if (existingJournal !== null && existingJournal.phase !== "committed") {
-      const recovered = await recoverPendingMigrationOnBoot({
-        app: options.app,
-        paths: options.paths,
-        contract,
-        verifySqliteDatabase: options.verifySqliteDatabase,
-        onFailpoint: options.onFailpoint,
-        forceStreamingFallback: options.forceStreamingFallback,
-        cowFullHashThresholdBytes: options.cowFullHashThresholdBytes,
-        sqliteFullQuickCheckThresholdBytes: options.sqliteFullQuickCheckThresholdBytes,
-        streamingChunkBytes: options.streamingChunkBytes,
-        autoFallbackBootFailureThreshold: autoFallbackThreshold,
-        skipAppLock: true,
-        fsOps: ops,
-        now: nowFn,
-        autoPruneOnCommit: options.autoPruneOnCommit,
-      });
-      if (recovered.outcome === "rolled_back" || recovered.outcome === "auto_fallback_prev") {
-        const snapshotFullPath = path.join(backupsDir, recovered.journal!.snapshotDir);
-        const manifest = await readSnapshotManifest(snapshotManifestPath(snapshotFullPath));
-        return {
-          outcome: recovered.outcome,
-          journal: recovered.journal!,
-          manifest,
-          snapshotDir: snapshotFullPath,
-          rollbackLogPath: recovered.rollbackLogPath,
-        };
+      if (existingJournal.phase === "rolled_back" && existingJournal.toVersion !== options.toVersion) {
+        await deleteMigrationJournal(journalFile, { fsOps: toDurableFsOps(ops) });
+      } else {
+        const recovered = await recoverPendingMigrationOnBoot({
+          app: options.app,
+          paths: options.paths,
+          contract,
+          verifySqliteDatabase: options.verifySqliteDatabase,
+          onFailpoint: options.onFailpoint,
+          forceStreamingFallback: options.forceStreamingFallback,
+          cowFullHashThresholdBytes: options.cowFullHashThresholdBytes,
+          sqliteFullQuickCheckThresholdBytes: options.sqliteFullQuickCheckThresholdBytes,
+          streamingChunkBytes: options.streamingChunkBytes,
+          autoFallbackBootFailureThreshold: autoFallbackThreshold,
+          skipAppLock: true,
+          fsOps: ops,
+          now: nowFn,
+          autoPruneOnCommit: options.autoPruneOnCommit,
+        });
+        if (recovered.outcome === "rolled_back" || recovered.outcome === "auto_fallback_prev") {
+          const snapshotFullPath = path.join(backupsDir, recovered.journal!.snapshotDir);
+          const manifest = await readSnapshotManifest(snapshotManifestPath(snapshotFullPath));
+          return {
+            outcome: recovered.outcome,
+            journal: recovered.journal!,
+            manifest,
+            snapshotDir: snapshotFullPath,
+            rollbackLogPath: recovered.rollbackLogPath,
+          };
+        }
       }
     }
 
@@ -2073,6 +2171,8 @@ export async function runGuardedMigration(options: RunGuardedMigrationOptions): 
         progressIntervalMs: options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS,
         ops,
         now: startTime,
+        stateDir: options.paths.state,
+        logsDir: options.paths.logs,
       });
 
       await persistJournal({ phase: "snapshot_ready" });
@@ -2146,6 +2246,8 @@ export async function runGuardedMigration(options: RunGuardedMigrationOptions): 
         dataDir: options.paths.data,
         snapshotDir: snapshotBuild.snapshotDir,
         contract,
+        stateDir: options.paths.state,
+        logsDir: options.paths.logs,
         verifySqliteDatabase: options.verifySqliteDatabase,
         onFailpoint: options.onFailpoint,
         forceStreamingFallback: options.forceStreamingFallback,
@@ -2286,6 +2388,15 @@ export async function recoverPendingMigrationOnBoot(
     }
 
     if (journal.phase === "rolled_back") {
+      if (options.currentAppVersion !== undefined && options.currentAppVersion !== journal.toVersion) {
+        await deleteMigrationJournal(journalFile, { fsOps: toDurableFsOps(ops) });
+        return {
+          outcome: "none",
+          journal: null,
+          rollbackLogPath: journal.rollbackLogPath ?? null,
+          restoredFiles: [],
+        };
+      }
       await persistJournal({
         bootFailureCount: journal.bootFailureCount + 1,
       });
@@ -2311,6 +2422,8 @@ export async function recoverPendingMigrationOnBoot(
       dataDir: options.paths.data,
       snapshotDir: snapshotFullPath,
       contract: options.contract,
+      stateDir: options.paths.state,
+      logsDir: options.paths.logs,
       verifySqliteDatabase: options.verifySqliteDatabase,
       onFailpoint: options.onFailpoint,
       forceStreamingFallback: options.forceStreamingFallback,

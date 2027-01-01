@@ -261,6 +261,13 @@ function isTransientOrSidecar(relativePath: string, sqlitePaths: ReadonlySet<str
   if (relativePath === ".backups" || relativePath.startsWith(".backups/")) {
     return true;
   }
+  if (
+    relativePath === "migration-journal.json" ||
+    relativePath.startsWith("migration-journal.json.") ||
+    relativePath === "migration.lock"
+  ) {
+    return true;
+  }
   for (const dbPath of sqlitePaths) {
     if (relativePath === `${dbPath}-wal` || relativePath === `${dbPath}-shm` || relativePath === `${dbPath}-journal`) {
       return true;

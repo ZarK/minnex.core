@@ -1249,6 +1249,164 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     expect(await snapshotTreeInventory(paths.data)).toEqual(preInventory);
   });
 
+  it("Section 5 regression (stateDir == dataDir): never deletes migration-journal.json or migration.lock during rollback with backupGlobs ['**']", async () => {
+    const sharedDir = path.join(root, "section5-shared-state-data");
+    await fs.mkdir(sharedDir, { recursive: true });
+    const sharedPaths = {
+      data: sharedDir,
+      state: sharedDir,
+      logs: sharedDir,
+    };
+    const dbPath = path.join(sharedDir, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "Before"]]);
+    await fs.writeFile(path.join(sharedDir, "note.md"), "clean-v1\n");
+    await fs.writeFile(path.join(sharedDir, "migration.lock"), "active-lock\n");
+    await checkpointSqliteDatabase(dbPath);
+
+    const wildcardContract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // Crash mid-rollback-copy: journal & migration.lock MUST survive rollback cleanup!
+    let journalExistedAtCrash = false;
+    let lockExistedAtCrash = false;
+    await expect(
+      runGuardedMigration({
+        app: "study",
+        paths: sharedPaths,
+        contract: wildcardContract,
+        fromVersion: "0.9.7",
+        toVersion: "0.9.8",
+        forceStreamingFallback: true,
+        migrate: async ({ dataDir }) => {
+          await fs.writeFile(path.join(dataDir, "note.md"), "CORRUPTED-HALF-MIGRATED");
+          await fs.writeFile(path.join(dataDir, "extra.bin"), "extraneous");
+          throw new Error("Simulated migration failure");
+        },
+        onFailpoint: async (fp) => {
+          if (fp === "FP_DURING_ROLLBACK_COPY") {
+            journalExistedAtCrash = fsSync.existsSync(migrationJournalPath(sharedDir));
+            lockExistedAtCrash = fsSync.existsSync(path.join(sharedDir, "migration.lock"));
+            throw new MigrationFailpointError(fp, "Simulated crash during rollback copy");
+          }
+        },
+      }),
+    ).rejects.toThrow(MigrationFailpointError);
+
+    expect(journalExistedAtCrash).toBe(true);
+    expect(lockExistedAtCrash).toBe(true);
+    expect(fsSync.existsSync(migrationJournalPath(sharedDir))).toBe(true);
+
+    // Boot recovery sees the intact journal and converges cleanly!
+    const recovered = await recoverPendingMigrationOnBoot({
+      app: "study",
+      paths: sharedPaths,
+      contract: wildcardContract,
+      forceStreamingFallback: true,
+    });
+    expect(recovered.outcome).toBe("auto_fallback_prev");
+    expect(await fs.readFile(path.join(sharedDir, "note.md"), "utf8")).toBe("clean-v1\n");
+    expect(fsSync.existsSync(path.join(sharedDir, "extra.bin"))).toBe(false);
+    expect(fsSync.existsSync(path.join(sharedDir, "migration.lock"))).toBe(true);
+    expect(fsSync.existsSync(migrationJournalPath(sharedDir))).toBe(true);
+  });
+
+  it("Section 5 regression (superseded rollback): allows newer toVersion 0.9.9 to migrate cleanly after failed 0.9.8 while preserving auto_fallback_prev for repeated 0.9.8", async () => {
+    const paths = makePaths("section5-superseded-rollback");
+    const dbPath = path.join(paths.data, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "Baseline"]]);
+    await checkpointSqliteDatabase(dbPath);
+    const contract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // 1. Failed 0.9.7 -> 0.9.8 leaves rolled_back journal (bootFailureCount: 1).
+    const failed098 = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async () => {
+        throw new Error("0.9.8 migration bug");
+      },
+    });
+    expect(failed098.outcome).toBe("rolled_back");
+    expect(failed098.journal.toVersion).toBe("0.9.8");
+    expect(failed098.journal.bootFailureCount).toBe(1);
+
+    // 2. Retrying the SAME broken 0.9.8 without acknowledging still escalates to auto_fallback_prev!
+    const retry098 = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async () => {
+        throw new Error("should not execute");
+      },
+    });
+    expect(retry098.outcome).toBe("auto_fallback_prev");
+    expect(retry098.journal.bootFailureCount).toBe(2);
+
+    // 3. Upgrading to fixed 0.9.9 (even with unacknowledged 0.9.8 rolled_back journal on disk!)
+    // clears the superseded 0.9.8 journal and executes a fresh guarded migration cleanly!
+    const upgraded099 = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.9",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir }) => {
+        await fs.writeFile(path.join(dataDir, "migrated-099.txt"), "ok\n");
+      },
+    });
+    expect(upgraded099.outcome).toBe("committed");
+    expect(upgraded099.journal.toVersion).toBe("0.9.9");
+    expect(upgraded099.journal.bootFailureCount).toBe(0);
+    expect(await fs.readFile(path.join(paths.data, "migrated-099.txt"), "utf8")).toBe("ok\n");
+
+    // 4. Also verify recoverPendingMigrationOnBoot({ currentAppVersion: "0.9.7" }) clears superseded rolled_back journal.
+    const paths2 = makePaths("section5-superseded-boot");
+    createSampleWalDb(path.join(paths2.data, "study.sqlite"), 1, [[1, "Baseline2"]]);
+    await checkpointSqliteDatabase(path.join(paths2.data, "study.sqlite"));
+    const failed2 = await runGuardedMigration({
+      app: "study",
+      paths: paths2,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async () => {
+        throw new Error("0.9.8 failure");
+      },
+    });
+    expect(failed2.outcome).toBe("rolled_back");
+    const boot097 = await recoverPendingMigrationOnBoot({
+      app: "study",
+      paths: paths2,
+      contract,
+      currentAppVersion: "0.9.7",
+    });
+    expect(boot097.outcome).toBe("none");
+    expect(fsSync.existsSync(migrationJournalPath(paths2.state))).toBe(false);
+  });
+
   it("Section 5 regression: budgets streaming-copy preflight for 2x+headroom and completes bounded-peak 2x restore on tight-quota volumes", async () => {
     // (1) Preflight math check: 100 GiB DB requires 100 GiB + 100 GiB + 20 GiB = 220 GiB; 120 GiB + 100 MiB MUST fail!
     const paths100 = makePaths("section5-preflight-100g");
