@@ -28,6 +28,7 @@ import {
   DOMAIN_KEY_REVOCATION,
   DOMAIN_SIGNING_CERT,
   DOMAIN_UPDATE_FEED,
+  DOMAIN_UPDATE_TIMESTAMP,
   ED25519_SIGNATURE_BYTES,
   ED25519_SPKI_DER_BYTES,
   MLDSA65_SIGNATURE_BYTES,
@@ -41,20 +42,27 @@ import {
   signReleaseCertificate,
   signRevocationList,
   signUpdateFeed,
+  signUpdateTimestamp,
   verifyFeed,
   verifyHybridDocument,
   verifyReleaseCertificate,
   verifyRevocationList,
+  verifyUpdateTimestamp,
   zeroHybridPrivateKeys,
 } from "../src/update-crypto.js";
 
 const HAS_NATIVE_PQC = isNativeMlDsa65Supported() && isNativeMlKem768Supported();
-import { COMPILED_COLD_ROOT_KEYS, type ColdRootTrustAnchor } from "../src/update-keys.js";
+import { COMPILED_COLD_ROOT_KEYS, defaultTimestampUrl, type ColdRootTrustAnchor } from "../src/update-keys.js";
 import {
   KEY_REVOCATION_FORMAT,
   RELEASE_MANIFEST_FORMAT,
   SIGNING_CERT_FORMAT,
   UPDATE_FEED_FORMAT,
+  UPDATE_POLICY_FORMAT,
+  UPDATE_SETTINGS_SCHEMA_V2,
+  UPDATE_TIMESTAMP_FORMAT,
+  parseUpdatePolicy,
+  parseUpdateSettingsV2,
   type UpdateFeedDocumentUnsigned,
 } from "../src/update-schemas.js";
 
@@ -298,6 +306,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
 
   it.runIf(HAS_NATIVE_PQC)("verifies a complete Cold Root -> Release Cert -> Feed + Revocations chain and fails closed against unprovisioned slots", () => {
     const chain = buildSignedChain();
+    const marchNow = new Date("2027-03-01T12:00:00Z");
     try {
       const ok = verifyFeed(chain.feed, {
         expectedApp: "photos",
@@ -305,6 +314,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
         revocations: chain.revocations,
         minFeedSequence: 5,
         minRevocationSequence: 2,
+        now: marchNow,
       });
       expect(ok.ok).toBe(true);
 
@@ -312,7 +322,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       // signed by a different root key MUST fail verification against it.
       expect(COMPILED_COLD_ROOT_KEYS[0]?.keyId).toBe("root-2027-v1");
       expect(COMPILED_COLD_ROOT_KEYS[0]?.provisioned).toBe(true);
-      const wrongRoot = verifyFeed(chain.feed, { expectedApp: "photos" });
+      const wrongRoot = verifyFeed(chain.feed, { expectedApp: "photos", now: marchNow });
       expect(wrongRoot.ok).toBe(false);
       if (!wrongRoot.ok) expect(wrongRoot.code).toBe("cert_ed25519_verification_failed");
 
@@ -328,6 +338,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       const unprovisioned = verifyFeed(chain.feed, {
         expectedApp: "photos",
         trustAnchors: [unprovisionedAnchor],
+        now: marchNow,
       });
       expect(unprovisioned.ok).toBe(false);
       if (!unprovisioned.ok) expect(unprovisioned.code).toBe("unprovisioned_root_key");
@@ -391,22 +402,23 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
 
   it.runIf(HAS_NATIVE_PQC)("rejects tampered payload, missing/bad signatures, wrong domain tag, expired cert, revoked keys, and sequence rollbacks", () => {
     const chain = buildSignedChain();
+    const marchNow = new Date("2027-03-01T12:00:00Z");
     try {
       // 1. Tampered payload
       const tamperedFeed = { ...chain.feed, feedSequence: 6 };
-      expect(verifyFeed(tamperedFeed, { trustAnchors: [chain.rootAnchor] }).ok).toBe(false);
+      expect(verifyFeed(tamperedFeed, { trustAnchors: [chain.rootAnchor], now: marchNow }).ok).toBe(false);
 
       // 2. Missing ML-DSA-65 signature
       const missingPq = { ...chain.feed, signatures: { ed25519: chain.feed.signatures.ed25519 } };
-      expect(verifyFeed(missingPq, { trustAnchors: [chain.rootAnchor] }).ok).toBe(false);
+      expect(verifyFeed(missingPq, { trustAnchors: [chain.rootAnchor], now: marchNow }).ok).toBe(false);
 
       // 3. Wrong app id
-      const wrongApp = verifyFeed(chain.feed, { expectedApp: "study", trustAnchors: [chain.rootAnchor] });
+      const wrongApp = verifyFeed(chain.feed, { expectedApp: "study", trustAnchors: [chain.rootAnchor], now: marchNow });
       expect(wrongApp.ok).toBe(false);
       if (!wrongApp.ok) expect(wrongApp.code).toBe("feed_app_mismatch");
 
       // 4. Feed sequence rollback
-      const feedRollback = verifyFeed(chain.feed, { trustAnchors: [chain.rootAnchor], minFeedSequence: 6 });
+      const feedRollback = verifyFeed(chain.feed, { trustAnchors: [chain.rootAnchor], minFeedSequence: 6, now: marchNow });
       expect(feedRollback.ok).toBe(false);
       if (!feedRollback.ok) expect(feedRollback.code).toBe("feed_sequence_rollback");
 
@@ -414,18 +426,46 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       const revRollback = verifyRevocationList(chain.revocations, {
         trustAnchors: [chain.rootAnchor],
         minSequence: 3,
+        now: marchNow,
       });
       expect(revRollback.ok).toBe(false);
       if (!revRollback.ok) expect(revRollback.code).toBe("revocation_sequence_rollback");
 
-      // 6. Expired cert (publishedAt after cert.notAfter)
+      // 6. Expired cert (both by feed.publishedAt AND by trusted wall-clock `now` even when feed.publishedAt was valid!)
       const expiredFeed = signUpdateFeed(
         { ...chain.unsignedFeed, publishedAt: "2028-06-01T00:00:00Z" },
         chain.releasePair,
       );
-      const expiredRes = verifyFeed(expiredFeed, { trustAnchors: [chain.rootAnchor] });
+      const expiredRes = verifyFeed(expiredFeed, { trustAnchors: [chain.rootAnchor], now: new Date("2028-06-01T00:01:00Z") });
       expect(expiredRes.ok).toBe(false);
       if (!expiredRes.ok) expect(expiredRes.code).toBe("cert_outside_validity_window");
+
+      const wallClockExpiredRes = verifyFeed(chain.feed, {
+        trustAnchors: [chain.rootAnchor],
+        now: new Date("2028-02-01T00:00:00Z"), // cert.notAfter is 2028-01-01; feed.publishedAt was 2027-03-01!
+      });
+      expect(wallClockExpiredRes.ok).toBe(false);
+      if (!wallClockExpiredRes.ok) expect(wallClockExpiredRes.code).toBe("cert_outside_validity_window");
+
+      // 6b. Expired feed.expiresAt relative to wall-clock `now`
+      const expFeed = signUpdateFeed(
+        { ...chain.unsignedFeed, expiresAt: "2027-03-15T00:00:00Z" },
+        chain.releasePair,
+      );
+      const feedExpRes = verifyFeed(expFeed, {
+        trustAnchors: [chain.rootAnchor],
+        now: new Date("2027-03-16T00:00:00Z"),
+      });
+      expect(feedExpRes.ok).toBe(false);
+      if (!feedExpRes.ok) expect(feedExpRes.code).toBe("feed_expired");
+
+      // 6c. Future-dated feed.publishedAt > now + 5m
+      const futureRes = verifyFeed(chain.feed, {
+        trustAnchors: [chain.rootAnchor],
+        now: new Date("2027-02-28T00:00:00Z"),
+      });
+      expect(futureRes.ok).toBe(false);
+      if (!futureRes.ok) expect(futureRes.code).toBe("feed_published_in_future");
 
       // 7. Revoked release keyId
       const revokedReleaseList = signRevocationList(
@@ -442,6 +482,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
         trustAnchors: [chain.rootAnchor],
         revocations: revokedReleaseList,
         minRevocationSequence: 3,
+        now: new Date("2027-03-02T00:01:00Z"),
       });
       expect(revokedRes.ok).toBe(false);
       if (!revokedRes.ok) expect(revokedRes.code).toBe("release_key_revoked");
@@ -449,6 +490,7 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       // 8. Revoked issuerRootKeyId
       const revokedRootCert = verifyReleaseCertificate(chain.cert, {
         trustAnchors: [chain.rootAnchor],
+        now: marchNow,
         referenceTime: "2027-03-01T00:00:00Z",
         revokedKeyIds: new Set(["root-2027-v1"]),
       });
@@ -465,12 +507,177 @@ describe("Suite F: Hybrid Ed25519 + ML-DSA-65 feed, cert, revocation, and anti-r
       expect(
         verifyReleaseCertificate(wrongDomainCert, {
           trustAnchors: [chain.rootAnchor],
+          now: marchNow,
           referenceTime: "2027-03-01T00:00:00Z",
         }).ok,
       ).toBe(false);
     } finally {
       zeroHybridPrivateKeys(chain.rootPair);
       zeroHybridPrivateKeys(chain.releasePair);
+    }
+  });
+
+  it.runIf(HAS_NATIVE_PQC)("Section 3: enforces update-timestamp-signing cert delegation, rejects timestamp certs on feeds, and validates TUF timestamp freshness & policy schemas", () => {
+    const chain = buildSignedChain();
+    const tsPair = generateHybridKeyPair();
+    const now = new Date("2027-03-01T12:00:00Z");
+    try {
+      const tsPub = exportHybridPublicKeys(tsPair);
+      const tsCert = signReleaseCertificate(
+        {
+          format: SIGNING_CERT_FORMAT,
+          keyId: "timestamp-2027-v1",
+          issuerRootKeyId: "root-2027-v1",
+          purpose: "update-timestamp-signing",
+          notBefore: "2027-01-01T00:00:00Z",
+          notAfter: "2028-01-01T00:00:00Z",
+          publicKeys: tsPub,
+        },
+        chain.rootPair,
+      );
+
+      // Using a delegated timestamp cert to sign a feed MUST be rejected with cert_wrong_purpose!
+      const badPurposeFeed = signUpdateFeed({ ...chain.unsignedFeed, signingCert: tsCert }, tsPair);
+      const badPurposeRes = verifyFeed(badPurposeFeed, {
+        expectedApp: "photos",
+        trustAnchors: [chain.rootAnchor],
+        now,
+      });
+      expect(badPurposeRes.ok).toBe(false);
+      if (!badPurposeRes.ok) expect(badPurposeRes.code).toBe("cert_wrong_purpose");
+
+      // Valid timestamp signed by delegated timestamp cert passes verifyUpdateTimestamp.
+      const tsDoc = signUpdateTimestamp(
+        {
+          format: UPDATE_TIMESTAMP_FORMAT,
+          app: "photos",
+          timestampSequence: 4,
+          publishedAt: "2027-03-01T00:00:00Z",
+          expiresAt: "2027-03-08T00:00:00Z",
+          feed: { sequence: 5, sha256: "a".repeat(64), sizeBytes: 1024 },
+          revocations: { sequence: 2, sha256: "b".repeat(64), sizeBytes: 512 },
+          signingCert: tsCert,
+        },
+        tsPair,
+      );
+      expect(
+        verifyUpdateTimestamp(tsDoc, {
+          expectedApp: "photos",
+          trustAnchors: [chain.rootAnchor],
+          revocations: chain.revocations,
+          minTimestampSequence: 4,
+          now,
+        }).ok,
+      ).toBe(true);
+
+      // Also accepts update-feed-signing cert for timestamp signing.
+      const tsWithFeedCert = signUpdateTimestamp(
+        {
+          format: UPDATE_TIMESTAMP_FORMAT,
+          app: "photos",
+          timestampSequence: 4,
+          publishedAt: "2027-03-01T00:00:00Z",
+          expiresAt: "2027-03-08T00:00:00Z",
+          feed: { sequence: 5, sha256: "a".repeat(64), sizeBytes: 1024 },
+          revocations: { sequence: 2, sha256: "b".repeat(64), sizeBytes: 512 },
+          signingCert: chain.cert,
+        },
+        chain.releasePair,
+      );
+      expect(verifyUpdateTimestamp(tsWithFeedCert, { expectedApp: "photos", trustAnchors: [chain.rootAnchor], now }).ok).toBe(true);
+
+      // Rejects expired timestamp, future timestamp, >14d validity, rollback, and revoked timestamp key.
+      const expiredTs = verifyUpdateTimestamp(tsDoc, {
+        expectedApp: "photos",
+        trustAnchors: [chain.rootAnchor],
+        now: new Date("2027-03-09T00:00:00Z"),
+      });
+      expect(expiredTs.ok).toBe(false);
+      if (!expiredTs.ok) expect(expiredTs.code).toBe("timestamp_expired");
+
+      const futureTs = verifyUpdateTimestamp(tsDoc, {
+        expectedApp: "photos",
+        trustAnchors: [chain.rootAnchor],
+        now: new Date("2027-02-28T00:00:00Z"),
+      });
+      expect(futureTs.ok).toBe(false);
+      if (!futureTs.ok) expect(futureTs.code).toBe("timestamp_published_in_future");
+
+      const rollbackTs = verifyUpdateTimestamp(tsDoc, {
+        expectedApp: "photos",
+        trustAnchors: [chain.rootAnchor],
+        minTimestampSequence: 5,
+        now,
+      });
+      expect(rollbackTs.ok).toBe(false);
+      if (!rollbackTs.ok) expect(rollbackTs.code).toBe("timestamp_sequence_rollback");
+
+      const revokedTs = verifyUpdateTimestamp(tsDoc, {
+        expectedApp: "photos",
+        trustAnchors: [chain.rootAnchor],
+        cachedRevokedKeyIds: new Set(["timestamp-2027-v1"]),
+        now,
+      });
+      expect(revokedTs.ok).toBe(false);
+      if (!revokedTs.ok) expect(revokedTs.code).toBe("release_key_revoked");
+
+      // > 14 day validity rejected by schema!
+      expect(() =>
+        signUpdateTimestamp(
+          {
+            format: UPDATE_TIMESTAMP_FORMAT,
+            app: "photos",
+            timestampSequence: 5,
+            publishedAt: "2027-03-01T00:00:00Z",
+            expiresAt: "2027-03-20T00:00:00Z", // 19 days > 14 days
+            feed: { sequence: 5, sha256: "a".repeat(64), sizeBytes: 1024 },
+            revocations: { sequence: 2, sha256: "b".repeat(64), sizeBytes: 512 },
+            signingCert: tsCert,
+          },
+          tsPair,
+        ),
+      ).toThrow(/14 days/);
+
+      // Domain separation: feed signature cannot verify as timestamp.
+      expect(DOMAIN_UPDATE_TIMESTAMP).toBe(UPDATE_TIMESTAMP_FORMAT);
+      expect(defaultTimestampUrl("photos")).toBe("https://minnex.app/updates/photos/timestamp.json");
+
+      // UpdatePolicy schema & UpdateSettingsV2 migration checks.
+      const policy = parseUpdatePolicy({
+        format: UPDATE_POLICY_FORMAT,
+        app: "photos",
+        stage: 1,
+        feedUrl: "https://minnex.app/updates/photos/minnex-update.json",
+        revocationsUrl: "https://minnex.app/updates/revocations.json",
+        timestampUrl: "https://minnex.app/updates/photos/timestamp.json",
+      });
+      expect(policy.stage).toBe(1);
+      expect(() => parseUpdatePolicy({ ...policy, stage: 2 })).toThrow();
+
+      const migratedOlderV2 = parseUpdateSettingsV2(
+        {
+          schema: UPDATE_SETTINGS_SCHEMA_V2,
+          enabled: true,
+          channel: "latest",
+          lastCheckedAt: "2027-01-01T00:00:00.000Z",
+          lastFeedSequence: 3,
+          lastRevocationSequence: 1,
+          initialCheckSent: true,
+          rolledBackVersions: {},
+          pausedSurfaces: [],
+        },
+        "0.9.7",
+      );
+      expect(migratedOlderV2.lastFeedSha256).toBeNull();
+      expect(migratedOlderV2.lastRevocationSha256).toBeNull();
+      expect(migratedOlderV2.lastTimestampSequence).toBe(0);
+      expect(migratedOlderV2.lastTimestampSha256).toBeNull();
+      expect(migratedOlderV2.cachedRevokedKeyIds).toEqual([]);
+      expect(migratedOlderV2.cachedRevocationsVerifiedAt).toBeNull();
+    } finally {
+      zeroHybridPrivateKeys(chain.rootPair);
+      zeroHybridPrivateKeys(chain.releasePair);
+      zeroHybridPrivateKeys(tsPair);
     }
   });
 });

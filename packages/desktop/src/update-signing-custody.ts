@@ -1,36 +1,49 @@
 import { execFile } from "node:child_process";
-import crypto, { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
+import crypto, { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  canonicalizeJcs,
   exportHybridPublicKeys,
   generateHybridKeyPair,
   signReleaseCertificate,
   signRevocationList,
   signUpdateFeed,
+  signUpdateTimestamp,
   verifyFeed,
+  verifyReleaseCertificate,
   verifyRevocationList,
+  verifyUpdateTimestamp,
   zeroHybridPrivateKeys,
   type HybridKeyPair,
   type HybridPrivateKeys,
 } from "./update-crypto.js";
 import { DEFAULT_REVOCATIONS_URL, type ColdRootTrustAnchor } from "./update-keys.js";
 import {
+  DEFAULT_FEED_VALIDITY_DAYS,
+  DEFAULT_TIMESTAMP_VALIDITY_DAYS,
   ENCRYPTED_KEY_BUNDLE_FORMAT,
   KEY_REVOCATION_FORMAT,
+  MAX_FEED_VALIDITY_DAYS,
+  MAX_TIMESTAMP_VALIDITY_DAYS,
   SIGNING_CERT_FORMAT,
   UPDATE_FEED_FORMAT,
+  UPDATE_TIMESTAMP_FORMAT,
   parseHybridPublicKeys,
   parseKeyRevocationList,
   parseReleaseManifest,
   parseSigningCert,
+  parseUpdateFeedDocument,
+  type FeedArtifactEntry,
+  type FeedChannelHead,
   type HybridPublicKeys,
   type KeyRevocationList,
   type ReleaseSigningCert,
   type RevocationReason,
   type UpdateFeedDocument,
   type UpdateFeedDocumentUnsigned,
+  type UpdateTimestampDocument,
 } from "./update-schemas.js";
 
 /**
@@ -121,8 +134,10 @@ export interface CustodyPlatformOptions {
   env?: NodeJS.ProcessEnv;
   home?: string;
   exec?: CustodyExecRunner;
-  /** Linux only: set false to skip secret-tool and use 0600 XDG config directly (e.g. headless hosts / tests). */
+  /** Linux only: defaults to true (libsecret via `secret-tool`). Set false only for headless fallback when explicitly allowed. */
   useSecretTool?: boolean;
+  /** Linux only: explicit opt-in required to allow falling back to a 0600 plaintext file when secret-tool is unavailable. */
+  allowPlaintextFileFallback?: boolean;
 }
 
 export function windowsOpTokenPath(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): string {
@@ -143,11 +158,15 @@ function assertValidTokenString(token: string): string {
   return trimmed;
 }
 
+function escapeMacSecurityInteractiveArg(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
 /**
- * Stores OP_SERVICE_ACCOUNT_TOKEN in the OS-native credential store:
- * - macOS: login Keychain via `security add-generic-password`
+ * Stores OP_SERVICE_ACCOUNT_TOKEN in the OS-native credential store with ZERO secrets in child `argv`:
+ * - macOS: login Keychain via `security -i` interactive stdin (`add-generic-password`)
  * - Windows: PowerShell DPAPI (`ProtectedData::Protect`, CurrentUser) at `%LOCALAPPDATA%\Minnex\Signing\op-token.dpapi`
- * - Linux: `secret-tool` (libsecret) when available, falling back to `$XDG_CONFIG_HOME/minnex-signing/op-token` (`0600`)
+ * - Linux: `secret-tool` (libsecret) by default; refuses plaintext `0600` file fallback unless explicitly opted in.
  */
 export async function storeOpServiceAccountToken(
   token: string,
@@ -160,12 +179,9 @@ export async function storeOpServiceAccountToken(
   const exec = options.exec ?? defaultCustodyExecRunner;
 
   if (platform === "darwin") {
-    const res = await exec(
-      "security",
-      ["add-generic-password", "-U", "-s", OP_KEYCHAIN_SERVICE, "-a", OP_KEYCHAIN_ACCOUNT, "-w", cleanToken],
-      { env },
-    );
-    if (res.exitCode !== 0) {
+    const commandLine = `add-generic-password -U -s ${escapeMacSecurityInteractiveArg(OP_KEYCHAIN_SERVICE)} -a ${escapeMacSecurityInteractiveArg(OP_KEYCHAIN_ACCOUNT)} -w ${escapeMacSecurityInteractiveArg(cleanToken)}\n`;
+    const res = await exec("security", ["-i"], { env, input: commandLine });
+    if (res.exitCode !== 0 || /security:\s*SecKeychain|error:/i.test(res.stderr)) {
       throw new Error(`Failed to store token in macOS Keychain (exit ${res.exitCode}): ${res.stderr.trim()}`);
     }
     return { location: `keychain:${OP_KEYCHAIN_SERVICE}/${OP_KEYCHAIN_ACCOUNT}` };
@@ -193,7 +209,8 @@ export async function storeOpServiceAccountToken(
     return { location: targetPath };
   }
 
-  if (options.useSecretTool === true) {
+  let secretToolErr = "";
+  if (options.useSecretTool !== false) {
     const secretToolRes = await exec(
       "secret-tool",
       ["store", "--label=Minnex Release Signing 1Password Token", "service", OP_KEYCHAIN_SERVICE, "account", OP_KEYCHAIN_ACCOUNT],
@@ -202,6 +219,13 @@ export async function storeOpServiceAccountToken(
     if (secretToolRes.exitCode === 0) {
       return { location: `libsecret:${OP_KEYCHAIN_SERVICE}/${OP_KEYCHAIN_ACCOUNT}` };
     }
+    secretToolErr = secretToolRes.stderr.trim() || `exit ${secretToolRes.exitCode}`;
+  }
+
+  if (options.allowPlaintextFileFallback !== true) {
+    throw new Error(
+      `Failed to store OP_SERVICE_ACCOUNT_TOKEN via Linux secret-tool${secretToolErr ? ` (${secretToolErr})` : ""}. Refusing plaintext 0600 file fallback unless allowPlaintextFileFallback (--allow-plaintext-file-fallback) is explicitly enabled.`,
+    );
   }
 
   const targetPath = linuxOpTokenPath(env, home);
@@ -265,7 +289,7 @@ export async function loadOpServiceAccountToken(
     return found.length > 0 ? found : null;
   }
 
-  if (options.useSecretTool === true) {
+  if (options.useSecretTool !== false) {
     const secretToolRes = await exec(
       "secret-tool",
       ["lookup", "service", OP_KEYCHAIN_SERVICE, "account", OP_KEYCHAIN_ACCOUNT],
@@ -313,7 +337,7 @@ export async function clearOpServiceAccountToken(options: CustodyPlatformOptions
   }
 
   let removed = false;
-  if (options.useSecretTool === true) {
+  if (options.useSecretTool !== false) {
     const res = await exec("secret-tool", ["clear", "service", OP_KEYCHAIN_SERVICE, "account", OP_KEYCHAIN_ACCOUNT], { env });
     if (res.exitCode === 0) removed = true;
   }
@@ -328,7 +352,7 @@ export async function clearOpServiceAccountToken(options: CustodyPlatformOptions
 // ---------------------------------------------------------------------------------------------------------------
 // Tier C: Portable Offline Encrypted Key Bundle (`minnex.encrypted-key-bundle/1`, Spec §1.4)
 
-export type KeyBundleTier = "cold-root" | "release-signing";
+export type KeyBundleTier = "cold-root" | "release-signing" | "timestamp-signing";
 
 export interface OfflineKeyBundlePayload {
   tier: KeyBundleTier;
@@ -364,7 +388,7 @@ export interface EncryptedKeyBundle {
   authTagBase64: string;
 }
 
-const KEY_BUNDLE_ID_RE = /^(root|release)-[0-9]{4}-v[0-9]+$/;
+const KEY_BUNDLE_ID_RE = /^(root|release|timestamp)-[0-9]{4}-v[0-9]+$/;
 
 function buildBundleAad(tier: KeyBundleTier, keyId: string): string {
   return `${ENCRYPTED_KEY_BUNDLE_FORMAT}\0${tier}\0${keyId}`;
@@ -384,7 +408,7 @@ export function encryptOfflineKeyBundle(
     throw new Error("Offline vault passphrase must be at least 8 characters.");
   }
   if (!KEY_BUNDLE_ID_RE.test(payload.keyId)) {
-    throw new Error(`Invalid keyId "${payload.keyId}": expected root-YYYY-vN or release-YYYY-vN.`);
+    throw new Error(`Invalid keyId "${payload.keyId}": expected root-YYYY-vN, release-YYYY-vN, or timestamp-YYYY-vN.`);
   }
   const N = options.scryptN ?? SCRYPT_DEFAULT_N;
   const r = options.scryptR ?? SCRYPT_DEFAULT_R;
@@ -450,7 +474,7 @@ export function decryptOfflineKeyBundle(bundle: unknown, passphrase: string): Of
   if (obj.format !== ENCRYPTED_KEY_BUNDLE_FORMAT) {
     throw new Error(`Unsupported key bundle format "${String(obj.format)}".`);
   }
-  if (obj.tier !== "cold-root" && obj.tier !== "release-signing") {
+  if (obj.tier !== "cold-root" && obj.tier !== "release-signing" && obj.tier !== "timestamp-signing") {
     throw new Error(`Invalid key bundle tier "${String(obj.tier)}".`);
   }
   if (typeof obj.keyId !== "string" || !KEY_BUNDLE_ID_RE.test(obj.keyId)) {
@@ -514,6 +538,43 @@ export function decryptOfflineKeyBundle(bundle: unknown, passphrase: string): Of
   }
 }
 
+/**
+ * Re-encrypts an existing offline `minnex.encrypted-key-bundle/1` bundle under a fresh distinct passphrase,
+ * immediately verifying decrypt + public-key parity before returning.
+ */
+export function reencryptOfflineKeyBundle(
+  bundle: unknown,
+  oldPassphrase: string,
+  newPassphrase: string,
+  options: { scryptN?: number; scryptR?: number; scryptP?: number } = {},
+): EncryptedKeyBundle {
+  if (typeof newPassphrase !== "string" || newPassphrase.length < 8) {
+    throw new Error("New offline vault passphrase must be at least 8 characters.");
+  }
+  if (newPassphrase === oldPassphrase) {
+    throw new Error("New offline vault passphrase must differ from the previous passphrase.");
+  }
+  const payload = decryptOfflineKeyBundle(bundle, oldPassphrase);
+  const reencrypted = encryptOfflineKeyBundle(payload, newPassphrase, options);
+  const verified = decryptOfflineKeyBundle(reencrypted, newPassphrase);
+  const checkPriv: HybridPrivateKeys = {
+    ed25519PrivatePkcs8Der: Buffer.from(verified.ed25519PrivatePkcs8Base64, "base64"),
+    mldsa65PrivatePkcs8Der: Buffer.from(verified.mldsa65PrivatePkcs8Base64, "base64"),
+  };
+  try {
+    const derivedPub = derivePublicKeysFromPrivate(checkPriv);
+    if (
+      derivedPub.ed25519SpkiBase64 !== payload.publicKeys.ed25519SpkiBase64 ||
+      derivedPub.mldsa65SpkiBase64 !== payload.publicKeys.mldsa65SpkiBase64
+    ) {
+      throw new Error("Re-encrypted offline key bundle failed public-key parity check.");
+    }
+  } finally {
+    zeroHybridPrivateKeys(checkPriv);
+  }
+  return reencrypted;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // 3-Tier Anti-Deadlock Key Loader (`loadReleaseSigningKeys`)
 
@@ -526,8 +587,8 @@ export interface OpSecretReferences {
 }
 
 export interface LoadSigningKeysOptions extends CustodyPlatformOptions {
-  /** Key kind to load. Defaults to "release" (also accepts "release-signing" or "cold-root"). */
-  kind?: "release" | "release-signing" | "cold-root";
+  /** Key kind to load. Defaults to "release" (also accepts "release-signing", "timestamp-signing", or "cold-root"). */
+  kind?: "release" | "release-signing" | "timestamp-signing" | "cold-root";
   /** 1Password vault name. Defaults to "Minnex Release Signing" (or "Private" for cold-root). */
   vault?: string;
   /** 1Password item title. Defaults to "release-2027-v1" (or "Minnex Cold Root 2027-v1" for cold-root). */
@@ -569,7 +630,9 @@ export function buildInteractiveOpEnv(baseEnv: NodeJS.ProcessEnv = process.env):
 }
 
 function normalizeBundleTier(kind: LoadSigningKeysOptions["kind"]): KeyBundleTier {
-  return kind === "cold-root" ? "cold-root" : "release-signing";
+  if (kind === "cold-root") return "cold-root";
+  if (kind === "timestamp-signing") return "timestamp-signing";
+  return "release-signing";
 }
 
 function defaultOpReferences(tier: KeyBundleTier, vault: string, item: string): OpSecretReferences {
@@ -577,7 +640,7 @@ function defaultOpReferences(tier: KeyBundleTier, vault: string, item: string): 
   return {
     ed25519PrivateRef: `${base}/ed25519_pkcs8_b64`,
     mldsa65PrivateRef: `${base}/mldsa65_pkcs8_b64`,
-    ...(tier === "release-signing" ? { signingCertRef: `${base}/certificate_json` } : {}),
+    ...(tier === "release-signing" || tier === "timestamp-signing" ? { signingCertRef: `${base}/certificate_json` } : {}),
   };
 }
 
@@ -711,7 +774,7 @@ export async function loadReleaseSigningKeys(options: LoadSigningKeysOptions = {
   // Tier A: Unattended Agent Mode using OP_SERVICE_ACCOUNT_TOKEN from env or OS credential store
   // (skipped for cold-root, which lives in Private/Personal vault and is interactive-only).
   let tierAError: string | null = null;
-  if (bundleTier === "release-signing") {
+  if (bundleTier === "release-signing" || bundleTier === "timestamp-signing") {
     const token = await loadOpServiceAccountToken(options);
     if (token) {
       try {
@@ -784,8 +847,10 @@ export interface ProvisionUpdateKeysOptions {
   outDir: string;
   rootKeyId?: string;
   releaseKeyId?: string;
-  /** Passphrase for writing encrypted Tier C offline vaults (`cold/<root>.enc.json`, `release/<release>.enc.json`). */
-  offlineVaultPassphrase: string;
+  /** Dedicated recovery passphrase for Cold Root offline vault (MUST be distinct from releaseVaultPassphrase). */
+  coldRootVaultPassphrase: string;
+  /** Dedicated recovery passphrase for Release Signing offline vault (MUST be distinct from coldRootVaultPassphrase). */
+  releaseVaultPassphrase: string;
   scryptN?: number;
   now?: Date;
   log?: (line: string) => void;
@@ -807,10 +872,23 @@ export interface ProvisionUpdateKeysResult {
 /**
  * Generates Tier 1 Cold Root and Year-1 Tier 2 Release compact PKCS#8 DER seeds strictly in RAM,
  * signs the 1-year release certificate and initial revocations ledger (sequence 1), writes 0600
- * `minnex.encrypted-key-bundle/1` `.enc.json` backups, immediately performs in-memory decrypt-and-verify
- * parity checks, and zeroes all private key buffers in finally. Zero plaintext private keys touch disk.
+ * `minnex.encrypted-key-bundle/1` `.enc.json` backups encrypted with DISTINCT recovery passphrases,
+ * immediately performs in-memory decrypt-and-verify parity checks, and zeroes all private key
+ * buffers in finally. Zero plaintext private keys touch disk.
  */
 export function provisionUpdateKeys(options: ProvisionUpdateKeysOptions): ProvisionUpdateKeysResult {
+  const coldPass = options.coldRootVaultPassphrase;
+  const releasePass = options.releaseVaultPassphrase;
+  if (typeof coldPass !== "string" || coldPass.length < 8) {
+    throw new Error("coldRootVaultPassphrase must be a non-empty string of at least 8 characters.");
+  }
+  if (typeof releasePass !== "string" || releasePass.length < 8) {
+    throw new Error("releaseVaultPassphrase must be a non-empty string of at least 8 characters.");
+  }
+  if (coldPass === releasePass) {
+    throw new Error("coldRootVaultPassphrase and releaseVaultPassphrase MUST be distinct recovery secrets.");
+  }
+
   const now = options.now ?? new Date();
   const year = now.getUTCFullYear();
   const rootKeyId = options.rootKeyId ?? `root-${year}-v1`;
@@ -871,7 +949,7 @@ export function provisionUpdateKeys(options: ProvisionUpdateKeysOptions): Provis
         signingCert: null,
         createdAt: notBefore,
       },
-      options.offlineVaultPassphrase,
+      coldPass,
       options.scryptN ? { scryptN: options.scryptN } : undefined,
     );
 
@@ -885,13 +963,13 @@ export function provisionUpdateKeys(options: ProvisionUpdateKeysOptions): Provis
         signingCert,
         createdAt: notBefore,
       },
-      options.offlineVaultPassphrase,
+      releasePass,
       options.scryptN ? { scryptN: options.scryptN } : undefined,
     );
 
-    // Mandatory immediate in-memory decrypt-and-verify round-trip before returning (Spec §1.3).
-    const verifiedRoot = decryptOfflineKeyBundle(rootBundle, options.offlineVaultPassphrase);
-    const verifiedRel = decryptOfflineKeyBundle(releaseBundle, options.offlineVaultPassphrase);
+    // Mandatory immediate in-memory decrypt-and-verify round-trip with distinct passphrases (Spec §1.3).
+    const verifiedRoot = decryptOfflineKeyBundle(rootBundle, coldPass);
+    const verifiedRel = decryptOfflineKeyBundle(releaseBundle, releasePass);
     const checkRootPriv: HybridPrivateKeys = {
       ed25519PrivatePkcs8Der: Buffer.from(verifiedRoot.ed25519PrivatePkcs8Base64, "base64"),
       mldsa65PrivatePkcs8Der: Buffer.from(verifiedRoot.mldsa65PrivatePkcs8Base64, "base64"),
@@ -940,7 +1018,7 @@ export function provisionUpdateKeys(options: ProvisionUpdateKeysOptions): Provis
     writeFileSync(revocationsFile, `${JSON.stringify(revocations, null, 2)}\n`, { mode: 0o644 });
     writeFileSync(publicAnchor, `${JSON.stringify(rootAnchor, null, 2)}\n`, { mode: 0o644 });
 
-    log(`Provisioned Cold Root ${rootKeyId} and Release key ${releaseKeyId} into ${outDir} (verified round-trip parity).`);
+    log(`Provisioned Cold Root ${rootKeyId} and Release key ${releaseKeyId} into ${outDir} (distinct passphrases verified).`);
     return {
       rootAnchor,
       signingCert,
@@ -959,22 +1037,355 @@ export function provisionUpdateKeys(options: ProvisionUpdateKeysOptions): Provis
   }
 }
 
+export interface MintTimestampCertificateOptions {
+  issuerRootKeyId: string;
+  timestampKeyId?: string;
+  /** Validity duration in days (default 365, max 370). */
+  validityDays?: number;
+  now?: Date;
+  trustAnchors?: readonly ColdRootTrustAnchor[];
+  /** Cold Root key custody options (used unless rootPrivateKeys is passed directly). */
+  custody?: LoadSigningKeysOptions;
+  rootPrivateKeys?: HybridPrivateKeys;
+  /** Optional output directory to write `timestamp/<timestampKeyId>.enc.json` and `timestamp-cert.json`. */
+  outDir?: string;
+  /** Dedicated recovery passphrase for encrypting the timestamp offline vault (required when outDir is set). */
+  timestampVaultPassphrase?: string;
+  scryptN?: number;
+  log?: (line: string) => void;
+}
+
+export interface MintTimestampCertificateResult {
+  signingCert: ReleaseSigningCert;
+  publicKeys: HybridPublicKeys;
+  tier?: SigningCustodyTier;
+  files?: {
+    timestampVault: string;
+    timestampCert: string;
+  };
+}
+
+const TIMESTAMP_KEY_ID_RE = /^timestamp-[0-9]{4}-v[0-9]+$/;
+
+/**
+ * Mints a narrowly delegated `minnex.signing-cert/1` with `purpose: "update-timestamp-signing"` and
+ * `timestamp-YYYY-vN` keyId, certified by the offline Cold Root key so routine timestamp refreshes
+ * never touch Cold Root. Zeroes all private key buffers in finally.
+ */
+export async function mintTimestampCertificate(
+  options: MintTimestampCertificateOptions,
+): Promise<MintTimestampCertificateResult> {
+  const now = options.now ?? new Date();
+  const year = now.getUTCFullYear();
+  const timestampKeyId = options.timestampKeyId ?? `timestamp-${year}-v1`;
+  if (!TIMESTAMP_KEY_ID_RE.test(timestampKeyId)) {
+    throw new Error(`timestampKeyId "${timestampKeyId}" must match timestamp-YYYY-vN.`);
+  }
+  const validityDays = options.validityDays ?? 365;
+  if (!Number.isFinite(validityDays) || validityDays <= 0 || validityDays > 370) {
+    throw new Error("Timestamp certificate validityDays must be between 1 and 370.");
+  }
+  if (options.outDir && (typeof options.timestampVaultPassphrase !== "string" || options.timestampVaultPassphrase.length < 8)) {
+    throw new Error("mintTimestampCertificate with outDir requires timestampVaultPassphrase (>= 8 characters).");
+  }
+
+  const tsPair = generateHybridKeyPair();
+  const log = options.log ?? (() => {});
+  try {
+    const tsPub = exportHybridPublicKeys(tsPair);
+    const notBefore = now.toISOString();
+    const notAfter = new Date(now.getTime() + validityDays * 24 * 60 * 60 * 1000).toISOString();
+
+    const signWithRoot = async (
+      rootPrivateKeys: HybridPrivateKeys,
+      tier?: SigningCustodyTier,
+    ): Promise<MintTimestampCertificateResult> => {
+      const signingCert = signReleaseCertificate(
+        {
+          format: SIGNING_CERT_FORMAT,
+          keyId: timestampKeyId,
+          issuerRootKeyId: options.issuerRootKeyId,
+          purpose: "update-timestamp-signing",
+          notBefore,
+          notAfter,
+          publicKeys: tsPub,
+        },
+        rootPrivateKeys,
+      );
+
+      const verifiedCert = verifyReleaseCertificate(signingCert, {
+        trustAnchors: options.trustAnchors,
+        now,
+        referenceTime: notBefore,
+        allowedPurposes: ["update-timestamp-signing"],
+      });
+      if (!verifiedCert.ok) {
+        throw new Error(`Minted timestamp certificate failed self-verification: ${verifiedCert.reason}`);
+      }
+
+      let files: { timestampVault: string; timestampCert: string } | undefined;
+      if (options.outDir) {
+        const pass = options.timestampVaultPassphrase!;
+        const bundle = encryptOfflineKeyBundle(
+          {
+            tier: "timestamp-signing",
+            keyId: timestampKeyId,
+            ed25519PrivatePkcs8Base64: tsPair.ed25519PrivatePkcs8Der.toString("base64"),
+            mldsa65PrivatePkcs8Base64: tsPair.mldsa65PrivatePkcs8Der.toString("base64"),
+            publicKeys: tsPub,
+            signingCert,
+            createdAt: notBefore,
+          },
+          pass,
+          options.scryptN ? { scryptN: options.scryptN } : undefined,
+        );
+        const checkDecrypted = decryptOfflineKeyBundle(bundle, pass);
+        const checkPriv: HybridPrivateKeys = {
+          ed25519PrivatePkcs8Der: Buffer.from(checkDecrypted.ed25519PrivatePkcs8Base64, "base64"),
+          mldsa65PrivatePkcs8Der: Buffer.from(checkDecrypted.mldsa65PrivatePkcs8Base64, "base64"),
+        };
+        try {
+          const derived = derivePublicKeysFromPrivate(checkPriv);
+          if (
+            derived.ed25519SpkiBase64 !== tsPub.ed25519SpkiBase64 ||
+            derived.mldsa65SpkiBase64 !== tsPub.mldsa65SpkiBase64
+          ) {
+            throw new Error("Timestamp offline key bundle round-trip parity check failed.");
+          }
+        } finally {
+          zeroHybridPrivateKeys(checkPriv);
+        }
+
+        const outDir = path.resolve(options.outDir);
+        const tsDir = path.join(outDir, "timestamp");
+        for (const dir of [outDir, tsDir]) {
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          if (process.platform !== "win32") chmodSync(dir, 0o700);
+        }
+        const timestampVault = path.join(tsDir, `${timestampKeyId}.enc.json`);
+        const timestampCert = path.join(outDir, "timestamp-cert.json");
+        writeFileSync(timestampVault, `${JSON.stringify(bundle, null, 2)}\n`, { mode: 0o600 });
+        if (process.platform !== "win32") chmodSync(timestampVault, 0o600);
+        writeFileSync(timestampCert, `${JSON.stringify(signingCert, null, 2)}\n`, { mode: 0o644 });
+        files = { timestampVault, timestampCert };
+      }
+
+      log(`Minted delegated timestamp certificate ${timestampKeyId} (purpose: update-timestamp-signing).`);
+      return {
+        signingCert,
+        publicKeys: tsPub,
+        ...(tier ? { tier } : {}),
+        ...(files ? { files } : {}),
+      };
+    };
+
+    if (options.rootPrivateKeys) {
+      return await signWithRoot(options.rootPrivateKeys);
+    }
+    if (!options.custody) {
+      throw new Error("mintTimestampCertificate requires either rootPrivateKeys or custody options.");
+    }
+    return await withSigningKeys({ ...options.custody, kind: "cold-root" }, (loaded) =>
+      signWithRoot(loaded.privateKeys, loaded.tier),
+    );
+  } finally {
+    zeroHybridPrivateKeys(tsPair);
+  }
+}
+
+export interface ReleaseProvenanceSpec {
+  /** Expected GitHub repository (`owner/repo`). */
+  repo: string;
+  /** Expected exact 40-character lowercase hex Git commit SHA. */
+  commit: string;
+  /** Expected release Git tag (e.g. `v0.9.8`). */
+  tag: string;
+  /** Expected GitHub Actions signer workflow identity (e.g. `ZarK/minnex.photos/.github/workflows/desktop-release.yml`). */
+  workflow: string;
+  /** Optional local git repository directory for `git verify-tag`. */
+  repoDir?: string;
+}
+
+export interface ProvenanceVerificationInput {
+  provenance: ReleaseProvenanceSpec;
+  artifactPaths: readonly string[];
+  exec: CustodyExecRunner;
+}
+
+export type ReleaseProvenanceVerifier = (input: ProvenanceVerificationInput) => Promise<void>;
+
+const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
+const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+/**
+ * Default mandatory provenance verifier for `sign-release`:
+ * 1. Verifies the signed Git tag resolves to the exact expected commit (`git verify-tag` or `gh api`).
+ * 2. Runs `gh attestation verify` against `--repo` and `--signer-workflow` for EVERY new executable artifact.
+ */
+export async function defaultVerifyReleaseProvenance(input: ProvenanceVerificationInput): Promise<void> {
+  const { provenance, artifactPaths, exec } = input;
+  if (!REPO_SLUG_RE.test(provenance.repo)) {
+    throw new Error(`Invalid provenance repo "${provenance.repo}": expected owner/repo.`);
+  }
+  if (!COMMIT_SHA_RE.test(provenance.commit)) {
+    throw new Error(`Invalid provenance commit "${provenance.commit}": expected 40-char lowercase hex SHA.`);
+  }
+  if (!TAG_RE.test(provenance.tag)) {
+    throw new Error(`Invalid provenance tag "${provenance.tag}": expected vX.Y.Z.`);
+  }
+  if (!provenance.workflow || provenance.workflow.trim().length === 0) {
+    throw new Error("Provenance --workflow is required.");
+  }
+  if (artifactPaths.length === 0) {
+    throw new Error("Provenance verification requires at least one executable artifact.");
+  }
+
+  // 1. Verify signed tag and exact commit parity.
+  const localRepoDir = provenance.repoDir ? path.resolve(provenance.repoDir) : null;
+  if (localRepoDir && existsSync(path.join(localRepoDir, ".git"))) {
+    const verifyTag = await exec("git", ["-C", localRepoDir, "verify-tag", provenance.tag]);
+    if (verifyTag.exitCode !== 0) {
+      throw new Error(`git verify-tag ${provenance.tag} failed: ${verifyTag.stderr.trim() || verifyTag.stdout.trim()}`);
+    }
+    const rev = await exec("git", ["-C", localRepoDir, "rev-list", "-n", "1", provenance.tag]);
+    const resolvedCommit = rev.stdout.trim();
+    if (rev.exitCode !== 0 || resolvedCommit !== provenance.commit) {
+      throw new Error(`Tag ${provenance.tag} resolves to commit "${resolvedCommit}", expected "${provenance.commit}".`);
+    }
+  } else {
+    const refRes = await exec("gh", ["api", `repos/${provenance.repo}/git/ref/tags/${provenance.tag}`]);
+    if (refRes.exitCode !== 0) {
+      throw new Error(`Failed to fetch tag ${provenance.tag} from ${provenance.repo}: ${refRes.stderr.trim()}`);
+    }
+    const refJson = JSON.parse(refRes.stdout) as { object?: { type?: string; sha?: string } };
+    if (refJson.object?.type !== "tag" || !refJson.object.sha) {
+      throw new Error(`Tag ${provenance.tag} on ${provenance.repo} must be a signed annotated tag.`);
+    }
+    const tagRes = await exec("gh", ["api", `repos/${provenance.repo}/git/tags/${refJson.object.sha}`]);
+    if (tagRes.exitCode !== 0) {
+      throw new Error(`Failed to fetch annotated tag object for ${provenance.tag}: ${tagRes.stderr.trim()}`);
+    }
+    const tagJson = JSON.parse(tagRes.stdout) as {
+      object?: { sha?: string };
+      verification?: { verified?: boolean; reason?: string };
+    };
+    if (tagJson.verification?.verified !== true) {
+      throw new Error(
+        `Tag ${provenance.tag} signature is not verified on GitHub (${String(tagJson.verification?.reason ?? "unverified")}).`,
+      );
+    }
+    if (tagJson.object?.sha !== provenance.commit) {
+      throw new Error(
+        `Verified tag ${provenance.tag} points to commit "${String(tagJson.object?.sha)}", expected "${provenance.commit}".`,
+      );
+    }
+  }
+
+  // 2. Verify SLSA / GitHub Artifact Attestation for EVERY new executable artifact.
+  for (const artifactPath of artifactPaths) {
+    const att = await exec("gh", [
+      "attestation",
+      "verify",
+      artifactPath,
+      "--repo",
+      provenance.repo,
+      "--signer-workflow",
+      provenance.workflow,
+      "--format",
+      "json",
+    ]);
+    if (att.exitCode !== 0) {
+      throw new Error(
+        `Artifact attestation verification failed for ${path.basename(artifactPath)}: ${att.stderr.trim() || att.stdout.trim()}`,
+      );
+    }
+    // Check commit binding if returned in JSON verification output.
+    if (att.stdout.trim().length > 0 && !att.stdout.includes(provenance.commit)) {
+      throw new Error(
+        `Artifact attestation for ${path.basename(artifactPath)} does not reference expected commit ${provenance.commit}.`,
+      );
+    }
+  }
+}
+
 export interface SignReleaseFeedOptions {
-  /** Unsigned feed payload (everything except signingCert and signatures, or with signingCert already attached). */
-  unsignedFeed: Omit<UpdateFeedDocumentUnsigned, "signingCert"> & { signingCert?: ReleaseSigningCert };
-  /** Optional committed release manifest (`releases/vX.Y.Z.json`) to assert byte-level parity against the feed. */
-  expectedReleaseManifest?: unknown;
-  /** Optional SHA256SUMS.txt content to assert every channel artifact sha256 matches. */
-  sha256SumsText?: string;
-  /** Minimum feedSequence floor (e.g. previous live feedSequence + 1). */
+  /** Unsigned feed payload (`feedSequence` and `expiresAt` are derived/validated automatically). */
+  unsignedFeed: Omit<UpdateFeedDocumentUnsigned, "signingCert" | "feedSequence" | "expiresAt"> & {
+    feedSequence?: number;
+    expiresAt?: string;
+    signingCert?: ReleaseSigningCert;
+  };
+  /** REQUIRED: committed release manifest (`releases/vX.Y.Z.json`) matching the newly released version. */
+  expectedReleaseManifest: unknown;
+  /** REQUIRED: SHA256SUMS.txt content covering 100% of new executable artifacts with zero undeclared extras. */
+  sha256SumsText: string;
+  /** REQUIRED: directory containing the actual downloaded release artifact files for recomputing exact digests. */
+  artifactsDir: string;
+  /** REQUIRED: current verified revocations.json (raw JSON Buffer/string or parsed KeyRevocationList) bound into timestamp.json. */
+  revocations: KeyRevocationList | string | Buffer;
+  /** Previous live minnex-update.json (required unless initializing sequence 1 with `minFeedSequence: 1`). */
+  previousFeed?: UpdateFeedDocument | null;
+  /** Minimum feedSequence floor (must be 1 when previousFeed is omitted). */
   minFeedSequence?: number;
+  /** REQUIRED: release provenance specification (repo, commit, tag, workflow). */
+  provenance: ReleaseProvenanceSpec;
+  /** Injectable provenance verifier for unit tests; defaults to defaultVerifyReleaseProvenance (git verify-tag / gh attestation verify). */
+  provenanceVerifier?: ReleaseProvenanceVerifier;
+  /** Validity duration for feed.expiresAt in days (default 30, max 90). */
+  feedValidityDays?: number;
+  /** Validity duration for timestamp.expiresAt in days (default 7, max 14). */
+  timestampValidityDays?: number;
+  /** Optional previous timestampSequence (defaults to deriving from feedSequence). */
+  previousTimestampSequence?: number;
   /** Trust anchors for mandatory self-verification before returning. */
   trustAnchors?: readonly ColdRootTrustAnchor[];
-  /** Signing cert if not embedded in loaded keys (e.g. loaded from a separate file). */
+  /** Signing cert for feed if not embedded in loaded release keys. */
   signingCert?: ReleaseSigningCert;
+  /** Custody options for Tier 2 Release Signing keys. */
   custody: LoadSigningKeysOptions;
+  /** Optional separate custody options for delegated Tier 2 Timestamp Signing keys (`purpose: "update-timestamp-signing"`). */
+  timestampCustody?: LoadSigningKeysOptions;
+  /** Signing cert for timestamp if not embedded in loaded timestamp keys. */
+  timestampSigningCert?: ReleaseSigningCert;
   /** Optional output path to write `minnex-update.json` (and detached `.sig`). */
   outFile?: string;
+  /** Optional output path to write `timestamp.json` (defaults to sibling `timestamp.json` next to `outFile`). */
+  timestampOutFile?: string;
+  now?: Date;
+}
+
+const EXECUTABLE_ARTIFACT_EXTS = [
+  ".pkg.tar.zst",
+  ".tar.gz",
+  ".tar.xz",
+  ".appimage",
+  ".exe",
+  ".msi",
+  ".msix",
+  ".dmg",
+  ".pkg",
+  ".zip",
+  ".deb",
+  ".rpm",
+  ".tgz",
+];
+
+function isExecutableArtifactFilename(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  if (
+    lower.endsWith(".blockmap") ||
+    lower.endsWith(".yml") ||
+    lower.endsWith(".yaml") ||
+    lower.endsWith(".sig") ||
+    lower.endsWith(".json") ||
+    lower.endsWith(".txt") ||
+    lower.endsWith(".asc") ||
+    path.basename(filename) === "PKGBUILD"
+  ) {
+    return false;
+  }
+  return EXECUTABLE_ARTIFACT_EXTS.some((ext) => lower.endsWith(ext));
 }
 
 function parseSha256Sums(text: string): Map<string, string> {
@@ -982,53 +1393,304 @@ function parseSha256Sums(text: string): Map<string, string> {
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    const match = /^([0-9a-f]{64})\s+(.+)$/.exec(trimmed);
+    const match = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(trimmed);
     if (!match) throw new Error(`Malformed SHA256SUMS line: ${trimmed}`);
-    map.set(match[2]!.trim(), match[1]!);
+    const filename = match[2]!.trim();
+    const hash = match[1]!;
+    const existing = map.get(filename);
+    if (existing !== undefined && existing !== hash) {
+      throw new Error(`Conflicting SHA256SUMS entries for ${filename}.`);
+    }
+    map.set(filename, hash);
   }
   return map;
 }
 
+function resolveRevocationsBytes(input: KeyRevocationList | string | Buffer): { rawBytes: Buffer; parsed: KeyRevocationList } {
+  if (Buffer.isBuffer(input)) {
+    return { rawBytes: input, parsed: parseKeyRevocationList(JSON.parse(input.toString("utf8"))) };
+  }
+  if (typeof input === "string") {
+    const rawBytes = Buffer.from(input, "utf8");
+    return { rawBytes, parsed: parseKeyRevocationList(JSON.parse(input)) };
+  }
+  const parsed = parseKeyRevocationList(input);
+  const rawBytes = Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+  return { rawBytes, parsed };
+}
+
 /**
- * Verifies unsigned feed invariants (manifest parity, SHA256SUMS parity, monotonic sequence),
- * signs the feed locally via the 3-tier key custody loader, self-verifies both Ed25519 AND
- * ML-DSA-65 signatures against trust anchors, and zeroes private keys in finally.
+ * Fail-closed release signing ceremony:
+ * 1. Requires committed release manifest, SHA256SUMS.txt, actual artifact files, verified revocations.json,
+ *    previous feed (or explicit initial sequence 1), and verified Git tag + SLSA artifact provenance.
+ * 2. Recomputes exact `sizeBytes`, `sha256`, and `sha512` from actual bytes in `artifactsDir`, requiring 100%
+ *    SHA256SUMS coverage with zero missing, conflicting, or extra undeclared executable entries.
+ * 3. Verifies retained channel heads match `previousFeed` bit-for-bit and contiguous `releases[]` history
+ *    drops or mutates zero prior entries.
+ * 4. Automatically derives `feedSequence`, sets `expiresAt`, dual-signs `minnex-update.json`, AND dual-signs
+ *    `timestamp.json` binding exact bytes & sequences of `minnex-update.json` and `revocations.json`.
  */
 export async function signReleaseFeed(
   options: SignReleaseFeedOptions,
-): Promise<{ feed: UpdateFeedDocument; tier: SigningCustodyTier; outFile?: string; sigFile?: string }> {
-  if (options.minFeedSequence !== undefined && options.unsignedFeed.feedSequence < options.minFeedSequence) {
+): Promise<{
+  feed: UpdateFeedDocument;
+  timestamp: UpdateTimestampDocument;
+  tier: SigningCustodyTier;
+  outFile?: string;
+  sigFile?: string;
+  timestampOutFile?: string;
+}> {
+  if (options.expectedReleaseManifest === undefined || options.expectedReleaseManifest === null) {
+    throw new Error("signReleaseFeed requires expectedReleaseManifest (--manifest).");
+  }
+  if (typeof options.sha256SumsText !== "string" || options.sha256SumsText.trim().length === 0) {
+    throw new Error("signReleaseFeed requires non-empty sha256SumsText (--checksums).");
+  }
+  if (typeof options.artifactsDir !== "string" || !existsSync(path.resolve(options.artifactsDir))) {
+    throw new Error("signReleaseFeed requires an existing artifactsDir (--artifacts-dir).");
+  }
+  if (options.revocations === undefined || options.revocations === null) {
+    throw new Error("signReleaseFeed requires verified revocations (--revocations).");
+  }
+  if (!options.provenance) {
+    throw new Error("signReleaseFeed requires provenance (--repo, --commit, --tag, --workflow).");
+  }
+
+  const now = options.now ?? new Date();
+  const expectedManifest = parseReleaseManifest(options.expectedReleaseManifest);
+  if (expectedManifest.app !== options.unsignedFeed.app) {
     throw new Error(
-      `feedSequence ${options.unsignedFeed.feedSequence} must be >= ${options.minFeedSequence} (strictly greater than previous live feed).`,
+      `Committed release manifest app "${expectedManifest.app}" disagrees with feed app "${options.unsignedFeed.app}".`,
+    );
+  }
+  if (options.provenance.tag !== `v${expectedManifest.version}`) {
+    throw new Error(
+      `Provenance tag "${options.provenance.tag}" does not match release manifest version "v${expectedManifest.version}".`,
     );
   }
 
-  if (options.expectedReleaseManifest !== undefined) {
-    const expected = parseReleaseManifest(options.expectedReleaseManifest);
-    const matching = options.unsignedFeed.releases.find((r) => r.version === expected.version);
-    if (!matching) {
-      throw new Error(`Unsigned feed is missing release entry for committed manifest version ${expected.version}.`);
+  const matchingRelease = options.unsignedFeed.releases.find((r) => r.version === expectedManifest.version);
+  if (!matchingRelease) {
+    throw new Error(`Unsigned feed is missing release entry for committed manifest version ${expectedManifest.version}.`);
+  }
+  if (canonicalizeJcs(parseReleaseManifest(matchingRelease)) !== canonicalizeJcs(expectedManifest)) {
+    throw new Error(
+      `Unsigned feed release ${expectedManifest.version} disagrees with committed releases/v${expectedManifest.version}.json.`,
+    );
+  }
+
+  // Validate previousFeed continuity, retained channel heads, and automatic feedSequence derivation.
+  let previousFeed: UpdateFeedDocument | null = null;
+  let derivedFeedSequence: number;
+  if (options.previousFeed !== undefined && options.previousFeed !== null) {
+    previousFeed = parseUpdateFeedDocument(options.previousFeed);
+    if (previousFeed.app !== options.unsignedFeed.app) {
+      throw new Error(`previousFeed app "${previousFeed.app}" disagrees with feed app "${options.unsignedFeed.app}".`);
     }
-    const parsedMatch = parseReleaseManifest(matching);
-    if (JSON.stringify(parsedMatch) !== JSON.stringify(expected)) {
-      throw new Error(`Unsigned feed release ${expected.version} disagrees with committed releases/v${expected.version}.json.`);
+    derivedFeedSequence = previousFeed.feedSequence + 1;
+    if (options.minFeedSequence !== undefined && derivedFeedSequence < options.minFeedSequence) {
+      throw new Error(
+        `Derived feedSequence ${derivedFeedSequence} is lower than required minFeedSequence ${options.minFeedSequence}.`,
+      );
+    }
+    if (options.unsignedFeed.feedSequence !== undefined && options.unsignedFeed.feedSequence !== derivedFeedSequence) {
+      throw new Error(
+        `Unsigned feedSequence ${options.unsignedFeed.feedSequence} disagrees with expected next sequence ${derivedFeedSequence} (previousFeed.feedSequence + 1).`,
+      );
+    }
+
+    // Contiguous releases[] history check: ZERO dropped or mutated historical releases!
+    const currentByVersion = new Map(
+      options.unsignedFeed.releases.map((r) => [r.version, canonicalizeJcs(parseReleaseManifest(r))]),
+    );
+    for (const prevRelease of previousFeed.releases) {
+      const currentCanonical = currentByVersion.get(prevRelease.version);
+      if (currentCanonical === undefined) {
+        throw new Error(
+          `Release history gap: previous ${prevRelease.category} release ${prevRelease.version} was dropped from releases[].`,
+        );
+      }
+      if (currentCanonical !== canonicalizeJcs(parseReleaseManifest(prevRelease))) {
+        throw new Error(`Release history tamper: previous release ${prevRelease.version} was mutated.`);
+      }
+    }
+  } else {
+    if (options.minFeedSequence !== 1) {
+      throw new Error(
+        "previousFeed (--previous-feed) is required unless initializing sequence 1 with minFeedSequence: 1 (--min-seq 1).",
+      );
+    }
+    derivedFeedSequence = 1;
+    if (options.unsignedFeed.feedSequence !== undefined && options.unsignedFeed.feedSequence !== 1) {
+      throw new Error(`Initial feed without previousFeed must use feedSequence 1, got ${options.unsignedFeed.feedSequence}.`);
     }
   }
 
-  if (options.sha256SumsText !== undefined) {
-    const sums = parseSha256Sums(options.sha256SumsText);
-    for (const head of [options.unsignedFeed.channels.latest, options.unsignedFeed.channels.beta]) {
-      if (!head) continue;
-      for (const artifact of Object.values(head.artifacts)) {
-        const expectedHash = sums.get(artifact.filename);
-        if (expectedHash !== undefined && expectedHash !== artifact.sha256) {
-          throw new Error(
-            `Artifact ${artifact.filename} sha256 ${artifact.sha256} disagrees with SHA256SUMS.txt (${expectedHash}).`,
-          );
+  // Validate channel heads: recompute digests from actual files for the new release head,
+  // and require retained channel heads to match previousFeed bit-for-bit.
+  const sums = parseSha256Sums(options.sha256SumsText);
+  const absArtifactsDir = path.resolve(options.artifactsDir);
+  const declaredNewArtifactNames = new Set<string>();
+  const newArtifactAbsPaths: string[] = [];
+
+  const verifyNewChannelHead = (head: FeedChannelHead, channelName: "latest" | "beta"): FeedChannelHead => {
+    const entries = Object.entries(head.artifacts);
+    if (entries.length === 0) {
+      throw new Error(`New release channel head "${channelName}" (${head.version}) must declare at least one artifact.`);
+    }
+    const verifiedArtifacts: Record<string, FeedArtifactEntry> = {};
+    for (const [key, artifact] of entries) {
+      const expectedSum = sums.get(artifact.filename);
+      if (expectedSum === undefined) {
+        throw new Error(`Missing SHA256SUMS.txt entry for artifact "${artifact.filename}".`);
+      }
+      const artifactPath = path.join(absArtifactsDir, artifact.filename);
+      if (!existsSync(artifactPath)) {
+        throw new Error(`Artifact file "${artifact.filename}" not found in artifactsDir (${absArtifactsDir}).`);
+      }
+      const stat = lstatSync(artifactPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(`Artifact "${artifact.filename}" must be a regular file, not a symbolic link.`);
+      }
+      const bytes = readFileSync(artifactPath);
+      const actualSize = bytes.length;
+      const actualSha256 = createHash("sha256").update(bytes).digest("hex");
+      const actualSha512 = createHash("sha512").update(bytes).digest("base64");
+
+      if (actualSha256 !== expectedSum) {
+        throw new Error(
+          `Artifact "${artifact.filename}" recomputed sha256 (${actualSha256}) disagrees with SHA256SUMS.txt (${expectedSum}).`,
+        );
+      }
+      if (actualSha256 !== artifact.sha256) {
+        throw new Error(
+          `Artifact "${artifact.filename}" feed sha256 (${artifact.sha256}) disagrees with actual file bytes (${actualSha256}).`,
+        );
+      }
+      if (actualSize !== artifact.sizeBytes) {
+        throw new Error(
+          `Artifact "${artifact.filename}" feed sizeBytes (${artifact.sizeBytes}) disagrees with actual file size (${actualSize}).`,
+        );
+      }
+      if (artifact.sha512 !== undefined && artifact.sha512 !== actualSha512) {
+        throw new Error(`Artifact "${artifact.filename}" feed sha512 disagrees with actual file bytes.`);
+      }
+      if (artifact.blockmapSha256) {
+        const blockmapPath = path.join(absArtifactsDir, `${artifact.filename}.blockmap`);
+        if (existsSync(blockmapPath)) {
+          const bmSha = createHash("sha256").update(readFileSync(blockmapPath)).digest("hex");
+          if (bmSha !== artifact.blockmapSha256) {
+            throw new Error(`Blockmap for "${artifact.filename}" sha256 disagrees with actual file bytes.`);
+          }
         }
       }
+      declaredNewArtifactNames.add(artifact.filename);
+      if (!newArtifactAbsPaths.includes(artifactPath)) {
+        newArtifactAbsPaths.push(artifactPath);
+      }
+      verifiedArtifacts[key] = {
+        ...artifact,
+        sizeBytes: actualSize,
+        sha256: actualSha256,
+        sha512: actualSha512,
+      };
+    }
+    return { version: head.version, artifacts: verifiedArtifacts };
+  };
+
+  let verifiedLatestHead: FeedChannelHead;
+  let verifiedBetaHead: FeedChannelHead | undefined;
+  let matchedNewReleaseHead = false;
+
+  if (options.unsignedFeed.channels.latest.version === expectedManifest.version) {
+    matchedNewReleaseHead = true;
+    verifiedLatestHead = verifyNewChannelHead(options.unsignedFeed.channels.latest, "latest");
+  } else {
+    if (!previousFeed) {
+      throw new Error(
+        `Retained channel head "latest" (${options.unsignedFeed.channels.latest.version}) requires previousFeed for bit-for-bit verification.`,
+      );
+    }
+    if (canonicalizeJcs(options.unsignedFeed.channels.latest) !== canonicalizeJcs(previousFeed.channels.latest)) {
+      throw new Error(
+        `Retained channel head "latest" (${options.unsignedFeed.channels.latest.version}) does not match previousFeed bit-for-bit.`,
+      );
+    }
+    verifiedLatestHead = options.unsignedFeed.channels.latest;
+  }
+
+  if (options.unsignedFeed.channels.beta !== undefined) {
+    if (options.unsignedFeed.channels.beta.version === expectedManifest.version) {
+      matchedNewReleaseHead = true;
+      verifiedBetaHead = verifyNewChannelHead(options.unsignedFeed.channels.beta, "beta");
+    } else {
+      if (!previousFeed || !previousFeed.channels.beta) {
+        throw new Error(
+          `Retained channel head "beta" (${options.unsignedFeed.channels.beta.version}) requires previousFeed.channels.beta for bit-for-bit verification.`,
+        );
+      }
+      if (canonicalizeJcs(options.unsignedFeed.channels.beta) !== canonicalizeJcs(previousFeed.channels.beta)) {
+        throw new Error(
+          `Retained channel head "beta" (${options.unsignedFeed.channels.beta.version}) does not match previousFeed.channels.beta bit-for-bit.`,
+        );
+      }
+      verifiedBetaHead = options.unsignedFeed.channels.beta;
     }
   }
+
+  if (!matchedNewReleaseHead) {
+    throw new Error(
+      `No channel head in unsigned feed matches committed release manifest version ${expectedManifest.version}.`,
+    );
+  }
+
+  // Reject any extra executable entries in SHA256SUMS.txt that are not declared in the new release channel head!
+  for (const filename of sums.keys()) {
+    if (isExecutableArtifactFilename(filename) && !declaredNewArtifactNames.has(filename)) {
+      throw new Error(
+        `Undeclared executable artifact "${filename}" in SHA256SUMS.txt is not referenced in the new channel head.`,
+      );
+    }
+  }
+
+  // Mandatory provenance check (Git signed tag + exact commit + SLSA artifact attestations).
+  const exec = options.custody.exec ?? defaultCustodyExecRunner;
+  const verifyProvenance = options.provenanceVerifier ?? defaultVerifyReleaseProvenance;
+  await verifyProvenance({
+    provenance: options.provenance,
+    artifactPaths: newArtifactAbsPaths,
+    exec,
+  });
+
+  // Verify revocations.json against Cold Root trust anchors and compute exact binding digest/size.
+  const { rawBytes: revRawBytes, parsed: parsedRevocations } = resolveRevocationsBytes(options.revocations);
+  const revCheck = verifyRevocationList(parsedRevocations, {
+    trustAnchors: options.trustAnchors,
+    now,
+  });
+  if (!revCheck.ok) {
+    throw new Error(`Revocations ledger failed verification: ${revCheck.reason}`);
+  }
+  const revSha256 = createHash("sha256").update(revRawBytes).digest("hex");
+  const revSizeBytes = revRawBytes.length;
+
+  const feedValidityDays = options.feedValidityDays ?? DEFAULT_FEED_VALIDITY_DAYS;
+  if (!Number.isFinite(feedValidityDays) || feedValidityDays <= 0 || feedValidityDays > MAX_FEED_VALIDITY_DAYS) {
+    throw new Error(`feedValidityDays must be between 1 and ${MAX_FEED_VALIDITY_DAYS}.`);
+  }
+  const timestampValidityDays = options.timestampValidityDays ?? DEFAULT_TIMESTAMP_VALIDITY_DAYS;
+  if (
+    !Number.isFinite(timestampValidityDays) ||
+    timestampValidityDays <= 0 ||
+    timestampValidityDays > MAX_TIMESTAMP_VALIDITY_DAYS
+  ) {
+    throw new Error(`timestampValidityDays must be between 1 and ${MAX_TIMESTAMP_VALIDITY_DAYS}.`);
+  }
+
+  const publishedAt = options.unsignedFeed.publishedAt || now.toISOString();
+  const feedExpiresAt =
+    options.unsignedFeed.expiresAt ??
+    new Date(Date.parse(publishedAt) + feedValidityDays * 24 * 60 * 60 * 1000).toISOString();
 
   return withSigningKeys({ ...options.custody, kind: "release-signing" }, async (loaded) => {
     const cert = options.signingCert ?? loaded.signingCert ?? options.unsignedFeed.signingCert;
@@ -1039,31 +1701,109 @@ export async function signReleaseFeed(
     const unsignedDoc: UpdateFeedDocumentUnsigned = {
       ...options.unsignedFeed,
       format: UPDATE_FEED_FORMAT,
+      feedSequence: derivedFeedSequence,
+      publishedAt,
+      expiresAt: feedExpiresAt,
       revocationsUrl: options.unsignedFeed.revocationsUrl || DEFAULT_REVOCATIONS_URL,
+      channels: {
+        latest: verifiedLatestHead,
+        ...(verifiedBetaHead ? { beta: verifiedBetaHead } : {}),
+      },
       signingCert: parsedCert,
     };
 
-    const signed = signUpdateFeed(unsignedDoc, loaded.privateKeys);
-    const selfVerify = verifyFeed(signed, {
-      expectedApp: signed.app,
+    const signedFeed = signUpdateFeed(unsignedDoc, loaded.privateKeys);
+    const selfVerify = verifyFeed(signedFeed, {
+      expectedApp: signedFeed.app,
       trustAnchors: options.trustAnchors,
-      minFeedSequence: options.minFeedSequence,
+      revocations: parsedRevocations,
+      minFeedSequence: derivedFeedSequence,
+      now,
     });
     if (!selfVerify.ok) {
       throw new Error(`Signed update feed failed mandatory self-verification: ${selfVerify.reason}`);
     }
 
+    const feedSerialized = `${JSON.stringify(signedFeed, null, 2)}\n`;
+    const feedRawBytes = Buffer.from(feedSerialized, "utf8");
+    const feedSha256 = createHash("sha256").update(feedRawBytes).digest("hex");
+    const feedSizeBytes = feedRawBytes.length;
+
+    const timestampSequence =
+      options.previousTimestampSequence !== undefined ? options.previousTimestampSequence + 1 : derivedFeedSequence;
+    const tsPublishedAt = now.toISOString();
+    const tsExpiresAt = new Date(now.getTime() + timestampValidityDays * 24 * 60 * 60 * 1000).toISOString();
+
+    const buildAndSignTimestamp = (tsPrivKeys: HybridPrivateKeys, tsCert: ReleaseSigningCert): UpdateTimestampDocument => {
+      const signedTs = signUpdateTimestamp(
+        {
+          format: UPDATE_TIMESTAMP_FORMAT,
+          app: signedFeed.app,
+          timestampSequence,
+          publishedAt: tsPublishedAt,
+          expiresAt: tsExpiresAt,
+          feed: {
+            sequence: signedFeed.feedSequence,
+            sha256: feedSha256,
+            sizeBytes: feedSizeBytes,
+          },
+          revocations: {
+            sequence: parsedRevocations.sequence,
+            sha256: revSha256,
+            sizeBytes: revSizeBytes,
+          },
+          signingCert: parseSigningCert(tsCert),
+        },
+        tsPrivKeys,
+      );
+      const tsCheck = verifyUpdateTimestamp(signedTs, {
+        expectedApp: signedFeed.app,
+        trustAnchors: options.trustAnchors,
+        revocations: parsedRevocations,
+        minTimestampSequence: timestampSequence,
+        now,
+      });
+      if (!tsCheck.ok) {
+        throw new Error(`Signed timestamp.json failed mandatory self-verification: ${tsCheck.reason}`);
+      }
+      return signedTs;
+    };
+
+    const signedTimestamp = options.timestampCustody
+      ? await withSigningKeys({ ...options.timestampCustody, kind: "timestamp-signing" }, async (tsLoaded) => {
+          const tsCert = options.timestampSigningCert ?? tsLoaded.signingCert;
+          if (!tsCert) {
+            throw new Error("A Cold-Root-signed timestamp signingCert is required when using timestampCustody.");
+          }
+          return buildAndSignTimestamp(tsLoaded.privateKeys, tsCert);
+        })
+      : buildAndSignTimestamp(loaded.privateKeys, parsedCert);
+
     let outFile: string | undefined;
     let sigFile: string | undefined;
+    let timestampOutFile: string | undefined;
     if (options.outFile) {
       outFile = path.resolve(options.outFile);
       sigFile = `${outFile}.sig`;
+      timestampOutFile = options.timestampOutFile
+        ? path.resolve(options.timestampOutFile)
+        : path.join(path.dirname(outFile), "timestamp.json");
       mkdirSync(path.dirname(outFile), { recursive: true });
-      writeFileSync(outFile, `${JSON.stringify(signed, null, 2)}\n`);
-      writeFileSync(sigFile, `${JSON.stringify({ keyId: signed.signingCert.keyId, signatures: signed.signatures }, null, 2)}\n`);
+      mkdirSync(path.dirname(timestampOutFile), { recursive: true });
+      writeFileSync(outFile, feedSerialized);
+      writeFileSync(
+        sigFile,
+        `${JSON.stringify({ keyId: signedFeed.signingCert.keyId, signatures: signedFeed.signatures }, null, 2)}\n`,
+      );
+      writeFileSync(timestampOutFile, `${JSON.stringify(signedTimestamp, null, 2)}\n`);
     }
 
-    return { feed: signed, tier: loaded.tier, ...(outFile ? { outFile, sigFile } : {}) };
+    return {
+      feed: signedFeed,
+      timestamp: signedTimestamp,
+      tier: loaded.tier,
+      ...(outFile ? { outFile, sigFile, timestampOutFile } : {}),
+    };
   });
 }
 
@@ -1110,6 +1850,7 @@ export async function revokeSigningKey(
     const check = verifyRevocationList(signed, {
       trustAnchors: options.trustAnchors,
       minSequence: nextSequence,
+      now: options.now,
     });
     if (!check.ok) {
       throw new Error(`Signed revocation list failed mandatory self-verification: ${check.reason}`);

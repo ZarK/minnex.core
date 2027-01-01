@@ -29,7 +29,30 @@ import {
 } from "../src/updates.js";
 import { builderConfig } from "../src/builder.js";
 import { checkUpdateFiles, updateFileName } from "../src/release.js";
-import { UPDATE_FEED_FORMAT, RELEASE_MANIFEST_FORMAT, SIGNING_CERT_FORMAT, type ReleaseManifest, type UpdateFeedDocument } from "../src/update-schemas.js";
+import {
+  exportHybridPublicKeys,
+  generateHybridKeyPair,
+  isNativeMlDsa65Supported,
+  signReleaseCertificate,
+  signRevocationList,
+  signUpdateFeed,
+  signUpdateTimestamp,
+  zeroHybridPrivateKeys,
+} from "../src/update-crypto.js";
+import type { ColdRootTrustAnchor } from "../src/update-keys.js";
+import {
+  KEY_REVOCATION_FORMAT,
+  RELEASE_MANIFEST_FORMAT,
+  SIGNING_CERT_FORMAT,
+  UPDATE_FEED_FORMAT,
+  UPDATE_POLICY_FORMAT,
+  UPDATE_TIMESTAMP_FORMAT,
+  type ReleaseManifest,
+  type UpdateFeedDocument,
+  type UpdatePolicyDocument,
+} from "../src/update-schemas.js";
+
+const HAS_NATIVE_PQC = isNativeMlDsa65Supported();
 
 const scratchDirs: string[] = [];
 
@@ -144,6 +167,7 @@ function controller(version: string, extra: Partial<ConstructorParameters<typeof
     feed: { provider: "github", owner: "ZarK", repo: "minnex.photos" },
     version,
     settingsFile: path.join(dir, "updates.json"),
+    allowUnsignedProviderForTests: true,
     log: (line) => logs.push(line),
     onState: (state) => states.push(state),
     setTimer: (callback, ms) => {
@@ -170,10 +194,10 @@ function controller(version: string, extra: Partial<ConstructorParameters<typeof
 }
 
 describe("update controller", () => {
-  it("sets the updater up: its own download step, install on quit, no downgrade, the feed", () => {
+  it("sets the updater up: its own download step, install-on-quit disabled until verified ready, no downgrade, the feed", () => {
     const { updater } = controller("1.0.0");
     expect(updater.autoDownload).toBe(false);
-    expect(updater.autoInstallOnAppQuit).toBe(true);
+    expect(updater.autoInstallOnAppQuit).toBe(false);
     expect(updater.allowDowngrade).toBe(false);
     expect(updater.feed).toEqual({ provider: "github", owner: "ZarK", repo: "minnex.photos" });
   });
@@ -290,18 +314,16 @@ describe("update controller", () => {
     expect(await t.c.checkNow()).toEqual({ status: "off" });
     expect(t.updater.calls).toHaveLength(0);
     expect(JSON.parse(readFileSync(t.file, "utf8"))).toMatchObject({ enabled: false });
-    // a new start reads the switch
+    // a new start reads the switch and schedules zero polling timers while disabled
     const again = controller("1.0.0", { settingsFile: t.file });
     expect(again.c.settings.enabled).toBe(false);
     expect(again.c.state).toEqual({ status: "off" });
     again.c.start();
-    expect(again.live().map((x) => x.ms)).toEqual([30_000]);
-    again.live()[0]?.callback();
-    await vi_flush();
+    expect(again.live()).toHaveLength(0);
     expect(again.updater.calls).toHaveLength(0);
-    // on again: a check soon
+    // on again: a check soon, and autoInstallOnAppQuit stays false until a verified update is ready
     t.c.setEnabled(true);
-    expect(t.updater.autoInstallOnAppQuit).toBe(true);
+    expect(t.updater.autoInstallOnAppQuit).toBe(false);
     expect(t.live().map((x) => x.ms)).toEqual([0]);
   });
 
@@ -497,7 +519,7 @@ describe("electron-updater against a local GitHub-style feed", () => {
     const settingsFile = path.join(dir, "updates.json");
     if (channel) writeUpdateSettings(settingsFile, { enabled: true, channel });
     const logs: string[] = [];
-    const c = new UpdateController({ updater, feed: { provider: "github", owner: OWNER, repo: REPO, host: hosted.host, protocol: "http" }, version: current, settingsFile, log: (l) => logs.push(l) });
+    const c = new UpdateController({ updater, feed: { provider: "github", owner: OWNER, repo: REPO, host: hosted.host, protocol: "http" }, version: current, settingsFile, allowUnsignedProviderForTests: true, log: (l) => logs.push(l) });
     return { c, dir, logs, requests: hosted.requests, updater };
   }
 
@@ -894,4 +916,673 @@ describe("5-category urgency resolver, macOS .zip self-update, minnex.updates/2,
       autoInstallOnAppQuit: false,
     });
   });
+});
+
+describe("Sections 1, 2, 3: Unified signed UpdateController (Stage 0/1 policy, 24h budget, TUF timestamp, artifact & before-quit verification)", () => {
+  it("refuses to construct UpdateController without signed options unless Stage 0 or explicit legacy test opt-in", () => {
+    const dir = scratch();
+    const updater = new FakeUpdater();
+    expect(
+      () =>
+        new UpdateController({
+          updater,
+          feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+          version: "0.9.1",
+          settingsFile: path.join(dir, "updates.json"),
+        }),
+    ).toThrow(/Unsigned update feeds are forbidden/);
+  });
+
+  it("Stage 0 baked-in policy produces zero network calls and keeps autoInstallOnAppQuit strictly false", async () => {
+    const dir = scratch();
+    const updater = new FakeUpdater();
+    let fetchCalls = 0;
+    const timers: Array<{ callback: () => void; ms: number; cleared: boolean }> = [];
+    const stage0Policy: UpdatePolicyDocument = {
+      format: UPDATE_POLICY_FORMAT,
+      app: "study",
+      stage: 0,
+      feedUrl: "https://minnex.app/updates/study/minnex-update.json",
+      revocationsUrl: "https://minnex.app/updates/revocations.json",
+      timestampUrl: "https://minnex.app/updates/study/timestamp.json",
+    };
+
+    const ctrl = new UpdateController({
+      updater,
+      feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+      version: "0.9.1",
+      settingsFile: path.join(dir, "updates.json"),
+      policy: stage0Policy,
+      signed: {
+        app: "study",
+        policy: stage0Policy,
+        target: "linux-x64",
+        installKind: "appimage",
+        fetch: (async () => {
+          fetchCalls += 1;
+          throw new Error("Stage 0 must never call fetch");
+        }) as unknown as typeof fetch,
+      },
+      setTimer: (cb, ms) => {
+        const t = { callback: cb, ms, cleared: false };
+        timers.push(t);
+        return t;
+      },
+      clearTimer: (t) => {
+        (t as { cleared: boolean }).cleared = true;
+      },
+    });
+
+    expect(ctrl.state).toEqual({ status: "off" });
+    expect(updater.autoInstallOnAppQuit).toBe(false);
+    ctrl.start();
+    expect(timers).toHaveLength(0);
+    expect(await ctrl.checkNow()).toEqual({ status: "off" });
+    ctrl.setEnabled(true);
+    expect(ctrl.state).toEqual({ status: "off" });
+    expect(fetchCalls).toBe(0);
+    expect(updater.calls).toHaveLength(0);
+    expect(updater.autoInstallOnAppQuit).toBe(false);
+  });
+
+  it.runIf(HAS_NATIVE_PQC)(
+    "runs full revocations -> timestamp -> feed -> provider -> artifact digest -> before-quit/installNow pipeline, enforces 24h restart budget, and fails closed on every attack vector",
+    async () => {
+      const baseNow = new Date("2027-01-10T12:00:00.000Z");
+      const rootPair = generateHybridKeyPair();
+      const rel1Pair = generateHybridKeyPair();
+      const rel2Pair = generateHybridKeyPair();
+      const tsPair = generateHybridKeyPair();
+
+      try {
+        const rootPub = exportHybridPublicKeys(rootPair);
+        const rel1Pub = exportHybridPublicKeys(rel1Pair);
+        const rel2Pub = exportHybridPublicKeys(rel2Pair);
+        const tsPub = exportHybridPublicKeys(tsPair);
+
+        const rootAnchor: ColdRootTrustAnchor = {
+          keyId: "root-2027-v1",
+          ed25519SpkiBase64: rootPub.ed25519SpkiBase64,
+          mldsa65SpkiBase64: rootPub.mldsa65SpkiBase64,
+          notBefore: "2027-01-01T00:00:00.000Z",
+          notAfter: "2037-01-01T00:00:00.000Z",
+          provisioned: true,
+        };
+
+        const rel1Cert = signReleaseCertificate(
+          {
+            format: SIGNING_CERT_FORMAT,
+            keyId: "release-2027-v1",
+            issuerRootKeyId: "root-2027-v1",
+            purpose: "update-feed-signing",
+            notBefore: "2027-01-01T00:00:00.000Z",
+            notAfter: "2028-01-01T00:00:00.000Z",
+            publicKeys: rel1Pub,
+          },
+          rootPair,
+        );
+        const rel2Cert = signReleaseCertificate(
+          {
+            format: SIGNING_CERT_FORMAT,
+            keyId: "release-2027-v2",
+            issuerRootKeyId: "root-2027-v1",
+            purpose: "update-feed-signing",
+            notBefore: "2027-01-01T00:00:00.000Z",
+            notAfter: "2028-01-01T00:00:00.000Z",
+            publicKeys: rel2Pub,
+          },
+          rootPair,
+        );
+        const tsCert = signReleaseCertificate(
+          {
+            format: SIGNING_CERT_FORMAT,
+            keyId: "timestamp-2027-v1",
+            issuerRootKeyId: "root-2027-v1",
+            purpose: "update-timestamp-signing",
+            notBefore: "2027-01-01T00:00:00.000Z",
+            notAfter: "2028-01-01T00:00:00.000Z",
+            publicKeys: tsPub,
+          },
+          rootPair,
+        );
+
+        const artifactBytes = Buffer.from("ELF-signed-minnex-study-0.9.3-appimage-payload");
+        const artifactSha256 = createHash("sha256").update(artifactBytes).digest("hex");
+        const artifactSha512 = digest512(artifactBytes);
+
+        function buildMetadataSet(opts: {
+          revSeq: number;
+          revokedKeys?: Array<{ keyId: string; revokedAt: string; reason: "key_compromise" | "scheduled_rotation" }>;
+          feedSeq: number;
+          tsSeq: number;
+          version: string;
+          category?: ReleaseManifest["category"];
+          useRel2?: boolean;
+          publishedAt?: string;
+          tsExpiresAt?: string;
+          feedExpiresAt?: string;
+        }) {
+          const publishedAt = opts.publishedAt ?? baseNow.toISOString();
+          const revObj = signRevocationList(
+            {
+              format: KEY_REVOCATION_FORMAT,
+              issuerRootKeyId: "root-2027-v1",
+              sequence: opts.revSeq,
+              publishedAt,
+              revokedKeys: opts.revokedKeys ?? [],
+            },
+            rootPair,
+          );
+          const revText = `${JSON.stringify(revObj, null, 2)}\n`;
+          const revBuf = Buffer.from(revText, "utf8");
+
+          const isMig = opts.category === "migration";
+          const feedObj = signUpdateFeed(
+            {
+              format: UPDATE_FEED_FORMAT,
+              app: "study",
+              feedSequence: opts.feedSeq,
+              publishedAt,
+              expiresAt: opts.feedExpiresAt ?? new Date(Date.parse(publishedAt) + 30 * 86_400_000).toISOString(),
+              revocationsUrl: "https://minnex.app/updates/revocations.json",
+              channels: {
+                latest: {
+                  version: opts.version,
+                  artifacts: {
+                    "linux-x64:appimage": {
+                      filename: `Minnex.Study-${opts.version}-linux-x64.AppImage`,
+                      url: `https://minnex.app/updates/study/download/${opts.version}/Minnex.Study-${opts.version}-linux-x64.AppImage`,
+                      sizeBytes: artifactBytes.length,
+                      sha256: artifactSha256,
+                      sha512: artifactSha512,
+                    },
+                  },
+                },
+              },
+              releases: [
+                {
+                  format: RELEASE_MANIFEST_FORMAT,
+                  app: "study",
+                  version: opts.version,
+                  channel: "latest",
+                  releasedAt: publishedAt,
+                  category: opts.category ?? "recommended",
+                  platforms: ["all"],
+                  summary: "Updates Study runtime and indexing reliability.",
+                  ...(isMig
+                    ? {
+                        migration: {
+                          fromSchemaVersions: { "study.sqlite": 1 },
+                          toSchemaVersions: { "study.sqlite": 2 },
+                          estimatedDurationSeconds: 10,
+                          description: "Migrates Study library database to schema v2.",
+                          downgradeSupported: false as const,
+                        },
+                      }
+                    : {}),
+                  wireProtocolVersion: 2,
+                },
+              ],
+              signingCert: opts.useRel2 ? rel2Cert : rel1Cert,
+            },
+            opts.useRel2 ? rel2Pair : rel1Pair,
+          );
+          const feedText = `${JSON.stringify(feedObj, null, 2)}\n`;
+          const feedBuf = Buffer.from(feedText, "utf8");
+
+          const tsObj = signUpdateTimestamp(
+            {
+              format: UPDATE_TIMESTAMP_FORMAT,
+              app: "study",
+              timestampSequence: opts.tsSeq,
+              publishedAt,
+              expiresAt: opts.tsExpiresAt ?? new Date(Date.parse(publishedAt) + 7 * 86_400_000).toISOString(),
+              feed: {
+                sequence: feedObj.feedSequence,
+                sha256: createHash("sha256").update(feedBuf).digest("hex"),
+                sizeBytes: feedBuf.length,
+              },
+              revocations: {
+                sequence: revObj.sequence,
+                sha256: createHash("sha256").update(revBuf).digest("hex"),
+                sizeBytes: revBuf.length,
+              },
+              signingCert: tsCert,
+            },
+            tsPair,
+          );
+          const tsText = `${JSON.stringify(tsObj, null, 2)}\n`;
+          return { revText, tsText, feedText, revObj, tsObj, feedObj };
+        }
+
+        // Helper for an in-memory mock UpdaterLike that records autoInstallOnAppQuit DURING downloadUpdate()
+        // and writes real staged artifact bytes to disk!
+        class VerifiableUpdater implements UpdaterLike {
+          autoDownload = true;
+          autoInstallOnAppQuit = true;
+          allowPrerelease = false;
+          allowDowngrade = true;
+          providerVersion: string | null = "0.9.3";
+          stagedFileToWrite: string | null = null;
+          stagedPayload: Buffer = artifactBytes;
+          autoInstallSeenDuringDownload: boolean | null = null;
+          checkCalls = 0;
+          downloadCalls = 0;
+          quitAndInstallCalls = 0;
+          private listeners = new Map<string, Array<(...a: any[]) => void>>();
+
+          setFeedURL() {}
+          async checkForUpdates() {
+            this.checkCalls += 1;
+            if (!this.providerVersion) return { isUpdateAvailable: false, updateInfo: { version: "0.9.2" } };
+            return { isUpdateAvailable: true, updateInfo: { version: this.providerVersion } };
+          }
+          async downloadUpdate() {
+            this.downloadCalls += 1;
+            this.autoInstallSeenDuringDownload = this.autoInstallOnAppQuit;
+            if (!this.stagedFileToWrite) return [];
+            mkdirSync(path.dirname(this.stagedFileToWrite), { recursive: true });
+            writeFileSync(this.stagedFileToWrite, this.stagedPayload);
+            for (const fn of this.listeners.get("update-downloaded") ?? []) {
+              fn({ version: this.providerVersion, downloadedFile: this.stagedFileToWrite });
+            }
+            return [this.stagedFileToWrite];
+          }
+          quitAndInstall() {
+            this.quitAndInstallCalls += 1;
+          }
+          on(event: string, listener: (...args: any[]) => void) {
+            const list = this.listeners.get(event) ?? [];
+            list.push(listener);
+            this.listeners.set(event, list);
+            return this;
+          }
+        }
+
+        const routes = new Map<string, () => Response>();
+        const mockFetch = (async (input: string | URL) => {
+          const url = String(input);
+          const handler = routes.get(url);
+          if (!handler) return new Response("not found", { status: 404 });
+          return handler();
+        }) as unknown as typeof fetch;
+
+        const stage1Policy: UpdatePolicyDocument = {
+          format: UPDATE_POLICY_FORMAT,
+          app: "study",
+          stage: 1,
+          feedUrl: "https://minnex.app/updates/study/minnex-update.json",
+          revocationsUrl: "https://minnex.app/updates/revocations.json",
+          timestampUrl: "https://minnex.app/updates/study/timestamp.json",
+        };
+
+        // --- Case 1: Full valid signed update + before-quit & installNow re-verification ---
+        {
+          const dir = scratch();
+          const settingsFile = path.join(dir, "updates.json");
+          const meta = buildMetadataSet({ revSeq: 1, feedSeq: 1, tsSeq: 1, version: "0.9.3" });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(meta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(meta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(meta.feedText, { status: 200 }));
+
+          const updater = new VerifiableUpdater();
+          updater.stagedFileToWrite = path.join(dir, "cache", "Minnex.Study-0.9.3-linux-x64.AppImage");
+          let beforeInstallCalled = 0;
+
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile,
+            policy: stage1Policy,
+            signed: {
+              app: "study",
+              policy: stage1Policy,
+              trustAnchors: [rootAnchor],
+              target: "linux-x64",
+              installKind: "appimage",
+              fetch: mockFetch,
+            },
+            now: () => baseNow,
+            beforeInstall: async () => {
+              beforeInstallCalled += 1;
+            },
+          });
+
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+          const state = await ctrl.checkNow();
+          expect(state).toEqual({ status: "ready", version: "0.9.3" });
+          // autoInstallOnAppQuit MUST have been false throughout downloadUpdate() and armed ONLY after digest verification!
+          expect(updater.autoInstallSeenDuringDownload).toBe(false);
+          expect(updater.autoInstallOnAppQuit).toBe(true);
+          expect(ctrl.handleBeforeQuit()).toEqual({ allowAutoInstall: true });
+          expect(await ctrl.installNow()).toBe(true);
+          expect(beforeInstallCalled).toBe(1);
+          expect(updater.quitAndInstallCalls).toBe(1);
+
+          // Persisted 24-hour check budget across TWO restarts within 24 hours: 0 extra automatic checks!
+          const timers2: Array<{ ms: number }> = [];
+          const restart2 = new UpdateController({
+            updater: new VerifiableUpdater(),
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile,
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => new Date(baseNow.getTime() + 2 * 60 * 60 * 1000), // +2h
+            random: () => 0.5,
+            setTimer: (_cb, ms) => {
+              timers2.push({ ms });
+              return {};
+            },
+            clearTimer: () => {},
+          });
+          restart2.start();
+          expect(timers2[0]!.ms).toBe(22 * 60 * 60 * 1000 + Math.floor(0.5 * UPDATE_JITTER_MAX_MS));
+
+          const timers3: Array<{ ms: number }> = [];
+          const restart3 = new UpdateController({
+            updater: new VerifiableUpdater(),
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile,
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => new Date(baseNow.getTime() + 5 * 60 * 60 * 1000), // +5h
+            random: () => 0,
+            setTimer: (_cb, ms) => {
+              timers3.push({ ms });
+              return {};
+            },
+            clearTimer: () => {},
+          });
+          restart3.start();
+          expect(timers3[0]!.ms).toBe(19 * 60 * 60 * 1000);
+        }
+
+        // --- Case 2: Post-download TOCTOU tamper fails handleBeforeQuit() and installNow() ---
+        {
+          const dir = scratch();
+          const meta = buildMetadataSet({ revSeq: 1, feedSeq: 1, tsSeq: 1, version: "0.9.3" });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(meta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(meta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(meta.feedText, { status: 200 }));
+
+          const updater = new VerifiableUpdater();
+          const stagedFile = path.join(dir, "cache", "Minnex.Study-0.9.3-linux-x64.AppImage");
+          updater.stagedFileToWrite = stagedFile;
+
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => baseNow,
+          });
+          expect((await ctrl.checkNow()).status).toBe("ready");
+          // Tamper staged file on disk before quit!
+          writeFileSync(stagedFile, Buffer.from("tampered-after-download"));
+          expect(ctrl.handleBeforeQuit()).toMatchObject({ allowAutoInstall: false, reason: "artifact_reverify_failed" });
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+          expect(existsSync(stagedFile)).toBe(false);
+          expect(await ctrl.installNow()).toBe(false);
+          expect(updater.quitAndInstallCalls).toBe(0);
+        }
+
+        // --- Case 3: HTTP 503 revocations endpoint fails closed (0 provider calls) ---
+        {
+          const dir = scratch();
+          routes.set(stage1Policy.revocationsUrl, () => new Response("unavailable", { status: 503 }));
+          const updater = new VerifiableUpdater();
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => baseNow,
+          });
+          const res = await ctrl.checkNow();
+          expect(res.status).toBe("error");
+          if (res.status === "error") expect(res.message).toContain("revocations_http_status_503");
+          expect(updater.checkCalls).toBe(0);
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+        }
+
+        // --- Case 4: Revocations persist IMMEDIATELY even when feed is rejected as signed by revoked key, then key rotation succeeds! ---
+        {
+          const dir = scratch();
+          const settingsFile = path.join(dir, "updates.json");
+          const revokedMeta = buildMetadataSet({
+            revSeq: 2,
+            revokedKeys: [{ keyId: "release-2027-v1", revokedAt: baseNow.toISOString(), reason: "key_compromise" }],
+            feedSeq: 2,
+            tsSeq: 2,
+            version: "0.9.3",
+            useRel2: false, // still signed by revoked rel1!
+          });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(revokedMeta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(revokedMeta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(revokedMeta.feedText, { status: 200 }));
+
+          const updater = new VerifiableUpdater();
+          updater.stagedFileToWrite = path.join(dir, "cache", "Minnex.Study-0.9.3-linux-x64.AppImage");
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile,
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => baseNow,
+          });
+          const rejected = await ctrl.checkNow();
+          expect(rejected.status).toBe("error");
+          if (rejected.status === "error") expect(rejected.message).toContain("release_key_revoked");
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+          // Revocation state MUST already be persisted in updates.json!
+          const saved = readUpdateStateFile(settingsFile, "0.9.2");
+          expect(saved.lastRevocationSequence).toBe(2);
+          expect(saved.cachedRevokedKeyIds).toContain("release-2027-v1");
+          expect(saved.lastRevocationSha256).toMatch(/^[0-9a-f]{64}$/);
+
+          // Anti-equivocation: conflicting revocations at sequence 2 MUST be rejected!
+          const equivRev = signRevocationList(
+            {
+              format: KEY_REVOCATION_FORMAT,
+              issuerRootKeyId: "root-2027-v1",
+              sequence: 2,
+              publishedAt: new Date(baseNow.getTime() + 1000).toISOString(),
+              revokedKeys: [{ keyId: "release-2027-v1", revokedAt: baseNow.toISOString(), reason: "scheduled_rotation" }],
+            },
+            rootPair,
+          );
+          routes.set(stage1Policy.revocationsUrl, () => new Response(`${JSON.stringify(equivRev, null, 2)}\n`, { status: 200 }));
+          const eqRes = await ctrl.checkNow();
+          expect(eqRes.status).toBe("error");
+          if (eqRes.status === "error") expect(eqRes.message).toContain("revocation_equivocation");
+
+          // Valid key rotation: feed signed by release-2027-v2 with revocations seq 3 succeeds!
+          const rotatedMeta = buildMetadataSet({
+            revSeq: 3,
+            revokedKeys: [{ keyId: "release-2027-v1", revokedAt: baseNow.toISOString(), reason: "key_compromise" }],
+            feedSeq: 3,
+            tsSeq: 3,
+            version: "0.9.3",
+            useRel2: true,
+          });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(rotatedMeta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(rotatedMeta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(rotatedMeta.feedText, { status: 200 }));
+          expect(await ctrl.checkNow()).toEqual({ status: "ready", version: "0.9.3" });
+          expect(updater.autoInstallOnAppQuit).toBe(true);
+        }
+
+        // --- Case 5: Cross-origin redirect & HTTPS->HTTP downgrade rejected; provider version mismatch & bad digest rejected ---
+        {
+          const dir = scratch();
+          const meta = buildMetadataSet({ revSeq: 1, feedSeq: 1, tsSeq: 1, version: "0.9.3" });
+          const updater = new VerifiableUpdater();
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => baseNow,
+          });
+
+          routes.set(stage1Policy.revocationsUrl, () => new Response(null, { status: 302, headers: { location: "https://evil.example/revocations.json" } }));
+          const crossOrigin = await ctrl.checkNow();
+          expect(crossOrigin.status).toBe("error");
+          if (crossOrigin.status === "error") expect(crossOrigin.message).toContain("redirect_cross_origin");
+
+          routes.set(stage1Policy.revocationsUrl, () => new Response(null, { status: 302, headers: { location: "http://minnex.app/updates/revocations.json" } }));
+          const downgrade = await ctrl.checkNow();
+          expect(downgrade.status).toBe("error");
+          if (downgrade.status === "error") expect(downgrade.message).toContain("redirect_protocol_downgrade");
+
+          // Restore valid metadata, make provider offer wrong version 0.9.4 -> provider_version_mismatch!
+          routes.set(stage1Policy.revocationsUrl, () => new Response(meta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(meta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(meta.feedText, { status: 200 }));
+          updater.providerVersion = "0.9.4";
+          const mismatch = await ctrl.checkNow();
+          expect(mismatch.status).toBe("error");
+          if (mismatch.status === "error") expect(mismatch.message).toContain("provider_version_mismatch");
+          expect(updater.downloadCalls).toBe(0);
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+
+          // Correct provider version, tampered download bytes -> artifact_verification_failed & deleted!
+          updater.providerVersion = "0.9.3";
+          const badFile = path.join(dir, "cache", "Minnex.Study-0.9.3-linux-x64.AppImage");
+          updater.stagedFileToWrite = badFile;
+          updater.stagedPayload = Buffer.from("wrong-bytes-wrong-digest-payload");
+          const badDigest = await ctrl.checkNow();
+          expect(badDigest.status).toBe("error");
+          if (badDigest.status === "error") expect(badDigest.message).toContain("artifact_verification_failed");
+          expect(existsSync(badFile)).toBe(false);
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+        }
+
+        // --- Case 6: Migration release NEVER arms autoInstallOnAppQuit, blocks handleBeforeQuit, and runs beforeMigrationInstall in installNow ---
+        {
+          const dir = scratch();
+          const migMeta = buildMetadataSet({ revSeq: 1, feedSeq: 1, tsSeq: 1, version: "0.9.3", category: "migration" });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(migMeta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(migMeta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(migMeta.feedText, { status: 200 }));
+
+          const updater = new VerifiableUpdater();
+          updater.stagedFileToWrite = path.join(dir, "cache", "Minnex.Study-0.9.3-linux-x64.AppImage");
+          let prevRetained = 0;
+
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            signed: {
+              app: "study",
+              policy: stage1Policy,
+              trustAnchors: [rootAnchor],
+              target: "linux-x64",
+              installKind: "appimage",
+              fetch: mockFetch,
+              beforeMigrationInstall: async () => {
+                prevRetained += 1;
+              },
+            },
+            now: () => baseNow,
+          });
+
+          // Automatic background check does NOT download migration update automatically.
+          expect((await ctrl.checkNow()).status).toBe("idle");
+          expect(updater.downloadCalls).toBe(0);
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+
+          // User-approved migration download reaches ready, STILL keeps autoInstallOnAppQuit = false!
+          expect(await ctrl.checkNow({ userInitiated: true, approveMigrationDownload: true })).toEqual({ status: "ready", version: "0.9.3" });
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+          expect(ctrl.handleBeforeQuit()).toMatchObject({ allowAutoInstall: false, reason: "migration_or_manual_requires_explicit_install" });
+
+          // Explicit installNow() runs .prev retention callback before quitAndInstall!
+          expect(await ctrl.installNow()).toBe(true);
+          expect(prevRetained).toBe(1);
+          expect(updater.quitAndInstallCalls).toBe(1);
+        }
+
+        // --- Case 7: Stale/expired timestamp rejected; long-offline client recovers cleanly on fresh metadata ---
+        {
+          const dir = scratch();
+          const settingsFile = path.join(dir, "updates.json");
+          const staleMeta = buildMetadataSet({
+            revSeq: 1,
+            feedSeq: 1,
+            tsSeq: 1,
+            version: "0.9.3",
+            publishedAt: "2027-01-01T00:00:00.000Z",
+            tsExpiresAt: "2027-01-08T00:00:00.000Z", // expired relative to baseNow (2027-01-10)
+          });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(staleMeta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(staleMeta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(staleMeta.feedText, { status: 200 }));
+
+          const updater = new VerifiableUpdater();
+          updater.stagedFileToWrite = path.join(dir, "cache", "Minnex.Study-0.9.3-linux-x64.AppImage");
+
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile,
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => baseNow,
+          });
+          const staleRes = await ctrl.checkNow();
+          expect(staleRes.status).toBe("error");
+          if (staleRes.status === "error") expect(staleRes.message).toContain("timestamp_expired");
+          expect(updater.autoInstallOnAppQuit).toBe(false);
+
+          // Client reconnects 60 days later with newer revocations + fresh timestamp + newer feed -> succeeds!
+          const laterNow = new Date("2027-03-10T12:00:00.000Z");
+          const freshMeta = buildMetadataSet({
+            revSeq: 4,
+            feedSeq: 12,
+            tsSeq: 20,
+            version: "0.9.3",
+            publishedAt: laterNow.toISOString(),
+          });
+          routes.set(stage1Policy.revocationsUrl, () => new Response(freshMeta.revText, { status: 200 }));
+          routes.set(stage1Policy.timestampUrl, () => new Response(freshMeta.tsText, { status: 200 }));
+          routes.set(stage1Policy.feedUrl, () => new Response(freshMeta.feedText, { status: 200 }));
+
+          const recoveredCtrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/study" },
+            version: "0.9.2",
+            settingsFile,
+            policy: stage1Policy,
+            signed: { app: "study", policy: stage1Policy, trustAnchors: [rootAnchor], target: "linux-x64", installKind: "appimage", fetch: mockFetch },
+            now: () => laterNow,
+          });
+          expect(await recoveredCtrl.checkNow()).toEqual({ status: "ready", version: "0.9.3" });
+          expect(recoveredCtrl.persistedState.lastFeedSequence).toBe(12);
+          expect(recoveredCtrl.persistedState.lastTimestampSequence).toBe(20);
+          expect(recoveredCtrl.persistedState.lastRevocationSequence).toBe(4);
+        }
+      } finally {
+        zeroHybridPrivateKeys(rootPair);
+        zeroHybridPrivateKeys(rel1Pair);
+        zeroHybridPrivateKeys(rel2Pair);
+        zeroHybridPrivateKeys(tsPair);
+      }
+    },
+  );
 });

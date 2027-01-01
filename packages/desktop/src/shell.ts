@@ -48,9 +48,20 @@ import {
   type ConnectionMode,
   type RemoteGatewayConfig,
 } from "./remote.js";
-import { installServices, servicesAction, uninstallServices, type InstallServicesResult, type UninstallServicesResult } from "./services.js";
+import { installServices, serviceTarget, servicesAction, uninstallServices, type InstallServicesResult, type UninstallServicesResult } from "./services.js";
 import { DESKTOP_ENV } from "./server.js";
-import { UpdateController, parseUpdateFeed, updateSupport, type UpdateFeed, type UpdateSettings, type UpdateState, type UpdaterLike } from "./updates.js";
+import {
+  UpdateController,
+  parseUpdateFeed,
+  updateSupport,
+  type SignedUpdateControllerOptions,
+  type UpdateFeed,
+  type UpdateSettings,
+  type UpdateState,
+  type UpdaterLike,
+} from "./updates.js";
+import type { UpdatePolicyDocument } from "./update-schemas.js";
+import type { DesktopTarget } from "./builder.js";
 import { SMOKE_EXPECT_ENV, createSmokeRecorder, pageOutcome, smokeFolder, type SmokeOutcome, type SmokeRecorder } from "./smoke.js";
 import { startServer, type RunningServer, type ServerSpec } from "./spawn.js";
 
@@ -134,12 +145,15 @@ export interface DesktopAppOptions {
    */
   services?: false | { resources: string };
   /**
-   * Where the app's releases are, for example { provider: "github", owner: "ZarK", repo: "minnex.photos" }. The shell
-   * checks when the app starts and every 6 hours, downloads an update in the background and installs it when the app
-   * quits. Help > Check for Updates, the "Update Automatically" switch and the Beta Channel are in the menu. Default:
-   * no updates. Updates run only in an installed app: Windows, and Linux as an AppImage.
+   * Where the app's releases are, for example { provider: "generic", url: "https://minnex.app/updates/photos" }.
+   * Every update check runs through the unified signed trust pipeline (`revocations.json` -> `timestamp.json` ->
+   * `minnex-update.json` -> staged artifact digest verification).
    */
   updates?: false | UpdateFeed;
+  /** Optional baked-in runtime update policy (`minnex.update-policy/1`). Stage 0 keeps update polling completely off. */
+  updatePolicy?: UpdatePolicyDocument;
+  /** Optional signed update verification overrides (capabilities, trustAnchors, beforeMigrationInstall, etc.). */
+  signedUpdates?: Partial<SignedUpdateControllerOptions>;
   /** Timeout for probing a paired remote HTTPS gateway. Defaults to 5 seconds. */
   remoteTimeoutMs?: number;
   /** Automatic retry interval when a paired remote gateway is unreachable. Defaults to 10 seconds. */
@@ -440,6 +454,7 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
 
   app.on("before-quit", (event) => {
     shuttingDown = true;
+    updates?.handleBeforeQuit();
     remoteController.dispose();
     if (quitReady || !server || server.exited) return;
     event.preventDefault();
@@ -785,11 +800,22 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
       const module = (await import("electron-updater")) as { autoUpdater?: UpdaterLike; default?: { autoUpdater?: UpdaterLike } };
       const updater = module.autoUpdater ?? module.default?.autoUpdater;
       if (!updater) throw new Error("electron-updater has no autoUpdater.");
+      const target = (options.signedUpdates?.target ?? serviceTarget()) as DesktopTarget;
+      const installKind = options.signedUpdates?.installKind ?? support.installKind ?? "nsis";
       updates = new UpdateController({
         updater,
         feed,
         version: app.getVersion(),
         settingsFile: path.join(paths.state, "updates.json"),
+        policy: options.updatePolicy ?? options.signedUpdates?.policy,
+        signed: {
+          app: options.app,
+          target,
+          installKind,
+          support,
+          ...options.signedUpdates,
+          ...(options.updatePolicy ? { policy: options.updatePolicy } : {}),
+        },
         beforeInstall: async () => {
           const running = server;
           if (running && !running.exited) await running.stop();
