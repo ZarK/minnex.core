@@ -71,6 +71,10 @@ on:
         description: Text that the first page of the installed app must show (empty for no check)
         type: string
         default: ""
+      require-release-manifest:
+        description: Fail release gates if releases/vX.Y.Z.json is missing on a release tag push
+        type: boolean
+        default: false
     secrets:
       APPLE_CERT_P12_B64:
         description: Base64-encoded Developer ID Application PKCS#12 certificate bundle for macOS signing
@@ -212,6 +216,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Scratch folders (never a real data folder)
         run: |
@@ -266,6 +271,19 @@ jobs:
             node "$MINNEX_CORE/packages/desktop/dist/bin.js" version --files "$files" --require-tag
           else
             node "$MINNEX_CORE/packages/desktop/dist/bin.js" version --files "$files"
+          fi
+      - name: Release governance check (minnex-desktop release-check)
+        if: needs.plan.outputs.release == 'true'
+        env:
+          MINNEX_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          APP_DIR: ${{ inputs.app-directory }}
+          REQUIRE_MANIFEST: ${{ inputs.require-release-manifest }}
+        run: |
+          set -euo pipefail
+          if [ -f "releases/${MINNEX_RELEASE_TAG}.json" ] || [ "$REQUIRE_MANIFEST" = true ]; then
+            node "$MINNEX_CORE/packages/desktop/dist/bin.js" release-check --tag "$MINNEX_RELEASE_TAG" --repo . --app-dir "$APP_DIR"
+          else
+            echo "No releases/${MINNEX_RELEASE_TAG}.json present yet; skipping release-check."
           fi
       - name: Typecheck
         if: inputs.typecheck != ''

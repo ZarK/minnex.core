@@ -15,6 +15,7 @@ import {
   REMOTE_CONNECTION_FORMAT,
   RemoteConnectionController,
   certificateFingerprintSha256,
+  checkHostVersionAlignment,
   normalizeCertPin,
   probeRemoteGateway,
   readRemoteConnection,
@@ -293,6 +294,41 @@ describe("TLS 1.3 pinned gateway probe, reconnect diagnostics, and auto-recovery
         negotiatedProtocol: "TLSv1.3",
         certFingerprintSha256: certA.pinSha256,
       });
+
+      // Positive: extended /health compatibility fields and TLS 1.3 key-exchange group visibility.
+      const okWithTls = await probeRemoteGateway({ url: gatewayUrl, certPinSha256: certA.pinSha256 }, "photos", { includeTlsDetails: true });
+      expect(okWithTls.ok).toBe(true);
+      if (okWithTls.ok) {
+        expect(typeof okWithTls.tlsKeyExchangeGroup).toBe("string");
+        expect(typeof okWithTls.postQuantumTlsActive).toBe("boolean");
+      }
+
+      // Host version alignment checks (client-ahead deferral & host-ahead upgrade prompt).
+      expect(
+        checkHostVersionAlignment({
+          localVersion: "0.9.7",
+          localWireProtocolVersion: 2,
+          targetRelease: { version: "0.9.8", wireProtocolVersion: 3, minCompatibleHostVersion: "0.9.8" },
+          host: { friendlyName: "Studio Mac", version: "0.9.7", wireProtocolVersion: 2 },
+        }),
+      ).toMatchObject({ aligned: false, direction: "client_ahead_of_host", action: "defer_client_update" });
+
+      expect(
+        checkHostVersionAlignment({
+          localVersion: "0.9.6",
+          localWireProtocolVersion: 1,
+          host: { friendlyName: "Studio Mac", version: "0.9.8", wireProtocolVersion: 2, minClientVersion: "0.9.7" },
+        }),
+      ).toMatchObject({ aligned: false, direction: "host_ahead_of_client", action: "prompt_client_update" });
+
+      expect(
+        checkHostVersionAlignment({
+          localVersion: "0.9.8",
+          localWireProtocolVersion: 2,
+          targetRelease: { version: "0.9.9", wireProtocolVersion: 2, minCompatibleHostVersion: "0.9.8" },
+          host: { friendlyName: "Studio Mac", version: "0.9.8", wireProtocolVersion: 2, minClientVersion: "0.9.7" },
+        }),
+      ).toEqual({ aligned: true, direction: "aligned", action: "proceed" });
 
       // Negative: mismatched certificate pin is rejected loudly.
       const mismatch = await probeRemoteGateway({ url: gatewayUrl, certPinSha256: certB.pinSha256 }, "photos");

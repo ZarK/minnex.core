@@ -443,13 +443,20 @@ export function updateChannelOf(version: string): string {
 }
 
 /**
- * The update file name that electron-builder writes for a platform and architecture;
- * macOS builds none (they have no zip to update from).
+ * The update file name that electron-builder writes for a platform and architecture.
+ * On macOS, returns `<channel>-mac.yml` when `macZip` is enabled (signed Developer ID `.zip`+`.blockmap` builds),
+ * or `null` for unsigned DMG-only builds.
  */
-export function updateFileName(version: string, platform: string, arch: BuildArch = "x64"): string | null {
+export function updateFileName(
+  version: string,
+  platform: string,
+  arch: BuildArch = "x64",
+  options: { macZip?: boolean } = {},
+): string | null {
   const channel = updateChannelOf(version);
   if (platform === "win32") return `${channel}.yml`;
   if (platform === "linux") return arch === "arm64" ? `${channel}-linux-arm64.yml` : `${channel}-linux.yml`;
+  if (platform === "darwin" && options.macZip) return `${channel}-mac.yml`;
   return null;
 }
 
@@ -557,8 +564,14 @@ export function mergeUpdateFiles(texts: string[], expectedVersion?: string): str
  * blockmaps of the installers it lists. Every file in the update file must exist in the folder, with the sha512 that
  * the file lists, and the version must be the build's.
  */
-export function checkUpdateFiles(directory: string, version: string, platform: string, arch: BuildArch = "x64"): string[] {
-  const name = updateFileName(version, platform, arch);
+export function checkUpdateFiles(
+  directory: string,
+  version: string,
+  platform: string,
+  arch: BuildArch = "x64",
+  options: { macZip?: boolean } = {},
+): string[] {
+  const name = updateFileName(version, platform, arch, options);
   if (name === null) return [];
   const file = path.join(directory, name);
   if (!existsSync(file)) throw new Error(`electron-builder wrote no ${name} in ${directory}; the installed app could not find updates.`);

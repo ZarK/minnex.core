@@ -7,7 +7,11 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { compareVersions, isVersion, probe, sendRequest, servicesFolder, SERVICE_MANIFEST_FORMAT, endpointOf } from "@tjalve/minnex-node-client";
 import { minnexPaths, minnexRoot, processCanHaveWrittenSync } from "@tjalve/minnex-storage";
+import type { DesktopTarget } from "./builder.js";
 import { isInsideDirectory } from "./home.js";
+import { verifyFeed } from "./update-crypto.js";
+import type { ColdRootTrustAnchor } from "./update-keys.js";
+import { resolveEffectiveUpdatePlan } from "./updates.js";
 
 /**
  * The shared services inside every Minnex app installer: Minnex.Node and Minnex.User, and later the
@@ -609,6 +613,7 @@ export function installedVersions(services: string, app: string): string[] {
 const REMOVING_SERVICE = /^\.removing-[a-z][a-z0-9]*-[0-9a-f]{8}$/;
 const STAGING_SERVICE = /^[a-z][a-z0-9]*\.staging(?:-extract)?$/;
 const BACKUP_SERVICE = /^[a-z][a-z0-9]*\.backup-[0-9a-f]{8}$/;
+const PREV_SERVICE = /^[a-z][a-z0-9]*\.prev$/;
 
 function isServiceLeftover(name: string): boolean {
   return REMOVING_SERVICE.test(name) || STAGING_SERVICE.test(name) || BACKUP_SERVICE.test(name);
@@ -625,7 +630,7 @@ export function installedServices(services: string, log: (line: string) => void 
   for (const entry of readdirSync(services, { withFileTypes: true })) {
     if (entry.name === CLIENTS_FOLDER || entry.name === SERVICES_MARKER || entry.name === SERVICES_LOCK) continue;
     if (entry.isDirectory() && NAME.test(entry.name) && isServiceFolder(services, entry.name)) found.push(entry.name);
-    else if (!(entry.isDirectory() && isServiceLeftover(entry.name))) log(`${path.join(services, entry.name)} is not a Minnex service; it stays as it is.`);
+    else if (!(entry.isDirectory() && (isServiceLeftover(entry.name) || PREV_SERVICE.test(entry.name)))) log(`${path.join(services, entry.name)} is not a Minnex service; it stays as it is.`);
   }
   return found.sort();
 }
@@ -763,6 +768,8 @@ export interface InstallServicesOptions extends ServicesFolderOptions {
   stopTimeoutMs?: number;
   /** Optional progress callback invoked only when a service is actually being installed or upgraded. */
   onProgress?: (status: ServicesProgress) => void;
+  /** Retain `<services>/<service>.prev` across migrating service updates until committed (Owner Decision A2). */
+  retainPrev?: boolean;
   /** Internal override for testing rollback on rename failure. */
   swapRename?: (from: string, to: string) => Promise<void>;
 }
@@ -927,10 +934,21 @@ export async function installServices(options: InstallServicesOptions): Promise<
       }
 
       if (backedUp) {
-        try {
-          rmSync(backup, { recursive: true, force: true });
-        } catch (error) {
-          log(`${backup} is left over: ${(error as Error).message}. The next install removes it.`);
+        if (options.retainPrev) {
+          const prevTarget = path.join(services, `${app}.prev`);
+          try {
+            if (existsSync(prevTarget)) rmSync(prevTarget, { recursive: true, force: true });
+            renameSync(backup, prevTarget);
+            log(`Retained previous ${app} copy at ${prevTarget}.`);
+          } catch (error) {
+            log(`Could not retain ${prevTarget}: ${(error as Error).message}.`);
+          }
+        } else {
+          try {
+            rmSync(backup, { recursive: true, force: true });
+          } catch (error) {
+            log(`${backup} is left over: ${(error as Error).message}. The next install removes it.`);
+          }
         }
       }
 
@@ -1072,4 +1090,199 @@ export function servicesAction(argv: readonly string[]): "install" | "uninstall"
     if (arg === `${SERVICES_ARG}=uninstall`) return "uninstall";
   }
   return null;
+}
+
+// ---------- out-of-band signed Minnex.Node security hot-swap (Spec §4.1) ----------
+
+export interface OutOfBandNodeUpdateOptions extends ServicesFolderOptions {
+  /** Signed `minnex.update-feed/1` document for `app: "node"`. */
+  signedFeed: unknown;
+  /** Optional signed `minnex.key-revocation/1` ledger. */
+  revocations?: unknown;
+  /** Cold Root trust anchors used for mandatory dual Ed25519 + ML-DSA-65 verification. */
+  trustAnchors?: readonly ColdRootTrustAnchor[];
+  /** Anti-rollback floor for feedSequence. */
+  minFeedSequence?: number;
+  /** Anti-rollback floor for revocations.sequence. */
+  minRevocationSequence?: number;
+  /** Target platform RID (e.g. "osx-arm64", "win-x64", "linux-x64"). Defaults to serviceTarget(). */
+  target?: DesktopTarget;
+  /** Whether Node network/paired surface is active (defaults to true for installed Node). */
+  nodePairedOrListening?: boolean;
+  /** Downloads the verified artifact URL and returns raw `.tar.gz` bytes. */
+  downloadArtifact: (url: string) => Promise<Buffer>;
+  /** How long to wait for a running Node service to stop after POST /v1/drain. Default 70 s. */
+  stopTimeoutMs?: number;
+  /** Retain `<services>/node.prev` after swap (defaults to true for hot-swap safety). */
+  retainPrev?: boolean;
+  /** Internal override for testing rollback on rename failure. */
+  swapRename?: (from: string, to: string) => Promise<void>;
+}
+
+export type OutOfBandNodeUpdateResult =
+  | { status: "skipped"; reason: string; installedVersion: string | null }
+  | { status: "rejected"; code: string; reason: string }
+  | { status: "updated"; fromVersion: string; toVersion: string; prevPath: string | null; files: number };
+
+/**
+ * Out-of-band verified `Minnex.Node` security hot-swap (Spec §4.1):
+ * 1. Verifies BOTH Ed25519 AND ML-DSA-65 signatures on `minnex-update.json` (and `revocations.json`)
+ *    against Cold Root trust anchors.
+ * 2. Resolves effective urgency for the installed Node version and proceeds ONLY when a newer
+ *    `security` release applies.
+ * 3. Downloads the `.tar.gz` archive, verifies exact SHA-256 against the signed feed artifact entry,
+ *    unpacks symlink-free into `<services>/node.staging`, drains any running copy via `POST /v1/drain`,
+ *    atomically swaps into `<services>/node` while retaining `<services>/node.prev`, and rolls back on failure.
+ */
+export async function applyOutOfBandNodeSecurityUpdate(
+  options: OutOfBandNodeUpdateOptions,
+): Promise<OutOfBandNodeUpdateResult> {
+  const log = options.log ?? (() => {});
+  const env = options.env ?? process.env;
+  const services = checkedServicesFolder(options);
+  if (!existsSync(services) || !isServicesFolder(services)) {
+    return { status: "skipped", reason: "No Minnex services folder is installed.", installedVersion: null };
+  }
+  const installedVersion = installedStableVersion(services, "node");
+  if (!installedVersion) {
+    return { status: "skipped", reason: "Minnex.Node is not installed in the services folder.", installedVersion: null };
+  }
+
+  const verified = verifyFeed(options.signedFeed, {
+    expectedApp: "node",
+    trustAnchors: options.trustAnchors,
+    revocations: options.revocations,
+    minFeedSequence: options.minFeedSequence,
+    minRevocationSequence: options.minRevocationSequence,
+  });
+  if (!verified.ok) {
+    return { status: "rejected", code: verified.code, reason: verified.reason };
+  }
+
+  const target = (options.target ?? serviceTarget()) as DesktopTarget;
+  const plan = resolveEffectiveUpdatePlan(verified.value.feed, {
+    installedVersion,
+    channel: "latest",
+    target,
+    installKind: "standalone-tarball",
+    capabilities: { nodePairedOrListening: options.nodePairedOrListening ?? true },
+  });
+
+  if (plan.action !== "update_available") {
+    return { status: "skipped", reason: `No update required (${plan.action}).`, installedVersion };
+  }
+  if (plan.effectiveCategory !== "security") {
+    return {
+      status: "skipped",
+      reason: `Node update ${plan.targetVersion} is category "${plan.effectiveCategory}", not an active security update.`,
+      installedVersion,
+    };
+  }
+  if (!plan.artifact) {
+    return {
+      status: "rejected",
+      code: "missing_artifact",
+      reason: `Signed Node feed has no artifact for ${target}:standalone-tarball.`,
+    };
+  }
+
+  const archiveBytes = await options.downloadArtifact(plan.artifact.url);
+  if (archiveBytes.length !== plan.artifact.sizeBytes) {
+    return {
+      status: "rejected",
+      code: "artifact_size_mismatch",
+      reason: `Downloaded Node archive size (${archiveBytes.length}) does not match signed feed (${plan.artifact.sizeBytes}).`,
+    };
+  }
+  const actualSha = createHash("sha256").update(archiveBytes).digest("hex");
+  if (actualSha !== plan.artifact.sha256) {
+    return {
+      status: "rejected",
+      code: "artifact_sha256_mismatch",
+      reason: `Downloaded Node archive SHA-256 (${actualSha}) does not match signed feed (${plan.artifact.sha256}).`,
+    };
+  }
+
+  const renameFn = options.swapRename ?? ((from: string, to: string) => fs.rename(from, to));
+  const retainPrev = options.retainPrev ?? true;
+
+  return withServicesLock(services, options.lockTimeoutMs ?? 120_000, async () => {
+    const current = installedStableVersion(services, "node");
+    if (!current) {
+      return { status: "skipped", reason: "Minnex.Node was removed before swap.", installedVersion: null };
+    }
+    if (compareVersions(plan.targetVersion, current) <= 0) {
+      return { status: "skipped", reason: `Minnex.Node ${current} is already up to date.`, installedVersion: current };
+    }
+
+    const staging = path.join(services, "node.staging");
+    const extractWork = path.join(services, "node.staging-extract");
+    const tempArchive = path.join(services, `.hotfix-node-${randomBytes(4).toString("hex")}.tar.gz`);
+    rmSync(staging, { recursive: true, force: true });
+    rmSync(extractWork, { recursive: true, force: true });
+    let files = 0;
+    try {
+      writeFileSync(tempArchive, archiveBytes, { mode: 0o600 });
+      mkdirSync(extractWork, { recursive: true });
+      await extractTarGzAsync(tempArchive, extractWork);
+      const top = readdirSync(extractWork);
+      if (top.length !== 1) {
+        throw new Error(`${plan.artifact!.filename} must hold one folder, not ${top.length} entries.`);
+      }
+      const extractedRoot = path.join(extractWork, top[0]!);
+      const rootStat = lstatSync(extractedRoot);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        throw new Error(`${plan.artifact!.filename} must hold one folder, not a link or file.`);
+      }
+      files = walkNoLinks(extractedRoot);
+      readServiceManifest(extractedRoot, "node", plan.targetVersion);
+      renameSync(extractedRoot, staging);
+    } catch (error) {
+      rmSync(staging, { recursive: true, force: true });
+      throw error;
+    } finally {
+      rmSync(extractWork, { recursive: true, force: true });
+      rmSync(tempArchive, { force: true });
+    }
+
+    const targetDir = path.join(services, "node");
+    const running = await runningCopy("node", env);
+    if (running && isInsideDirectory(running.executable, targetDir)) {
+      log(`node ${running.version} runs (process ${running.pid}); draining before security hot-swap to ${plan.targetVersion}.`);
+      await stopService("node", env, running.pid, options.stopTimeoutMs ?? 70_000, log);
+    }
+
+    const backup = path.join(services, `node.backup-${randomBytes(4).toString("hex")}`);
+    let backedUp = false;
+    try {
+      await renameFn(targetDir, backup);
+      backedUp = true;
+      await renameFn(staging, targetDir);
+    } catch (error) {
+      if (backedUp && !existsSync(targetDir) && existsSync(backup)) {
+        try {
+          renameSync(backup, targetDir);
+          log("Rolled back node to previous copy after hot-swap failure.");
+        } catch (rollbackError) {
+          log(`CRITICAL: failed to roll back ${backup} to ${targetDir}: ${(rollbackError as Error).message}`);
+        }
+      }
+      rmSync(staging, { recursive: true, force: true });
+      throw error;
+    }
+
+    let prevPath: string | null = null;
+    if (backedUp) {
+      if (retainPrev) {
+        prevPath = path.join(services, "node.prev");
+        if (existsSync(prevPath)) rmSync(prevPath, { recursive: true, force: true });
+        renameSync(backup, prevPath);
+      } else {
+        rmSync(backup, { recursive: true, force: true });
+      }
+    }
+
+    log(`Hot-swapped Minnex.Node from ${current} to ${plan.targetVersion} (${files} files, dual PQC verified).`);
+    return { status: "updated", fromVersion: current, toVersion: plan.targetVersion, prevPath, files };
+  }, log);
 }

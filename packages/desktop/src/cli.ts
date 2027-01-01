@@ -4,10 +4,20 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type LinuxFormat } from "./builder.js";
 import { electronPackageDir, fetchElectron } from "./fetch-electron.js";
+import { runDepCheck, runReleaseCheck, runRepoAudit } from "./governance.js";
 import { cleanupMacSigningKeychain, setupMacSigningKeychain } from "./mac-signing.js";
 import { pack } from "./pack.js";
 import { pinServices, serviceTarget, servicesStatus, stageServices } from "./services.js";
 import { runSmoke } from "./smoke-run.js";
+import {
+  clearOpServiceAccountToken,
+  provisionUpdateKeys,
+  revokeSigningKey,
+  signReleaseFeed,
+  storeOpServiceAccountToken,
+} from "./update-signing-custody.js";
+import type { ColdRootTrustAnchor } from "./update-keys.js";
+import type { KeyRevocationList, ReleaseSigningCert, RevocationReason, UpdateFeedDocumentUnsigned } from "./update-schemas.js";
 import {
   assertReleaseVersion,
   extractRelease,
@@ -60,6 +70,27 @@ const USAGE = `Usage: minnex-desktop <command>
       The installed versions of each shared service and the apps that carry them (MINNEX_SERVICES_DIR is honoured).
   mac-keychain <setup|cleanup>
       Imports APPLE_CERT_P12_B64 into an ephemeral macOS Keychain for CI signing (setup) and deletes it afterwards (cleanup).
+  provision-update-keys --out <dir> [--root-key-id <id>] [--release-key-id <id>] [--passphrase <str>]
+      Generates Tier 1 Cold Root and Tier 2 Release hybrid Ed25519 + ML-DSA-65 keypairs, encrypted Tier C offline
+      vaults, release-cert.json, revocations.json, and public root trust anchor JSON (never prints private keys).
+  store-op-token [--token <str>] [--clear]
+      Stores (or clears) OP_SERVICE_ACCOUNT_TOKEN in the OS-native credential store (macOS Keychain, Windows DPAPI,
+      or Linux 0600 XDG config) for Tier A unattended signing.
+  sign-release --unsigned <file> --out <file> [--manifest <releases/vX.Y.Z.json>] [--checksums <SHA256SUMS.txt>]
+      [--cert <release-cert.json>] [--trust-anchor <root-anchor.public.json>] [--min-seq <N>]
+      [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--passphrase <str>]
+      Dual-signs an unsigned update feed locally with Ed25519 + ML-DSA-65 via 3-tier anti-deadlock custody
+      (Tier A 1Password service account -> Tier B interactive desktop app fallback -> Tier C offline vault).
+  revoke-signing-key --issuer <root-key-id> --revoke <key-id> --reason <scheduled_rotation|key_compromise|superseded>
+      --out <file> [--previous <revocations.json>] [--trust-anchor <root-anchor.public.json>]
+      [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--passphrase <str>]
+      Increments monotonic revocations.json sequence and dual-signs it with Cold Root keys.
+  release-check --tag <vX.Y.Z> [--repo <dir>] [--base-ref <ref>] [--app-dir <dir>]
+      Enforces release manifest schema, $asd-ste100 calm tone, storage-contract.json migration diff, and ABI diff.
+  dep-check [--repo <dir>] [--base-ref <ref>]
+      Enforces supply-chain-guard v2.0.1 (7d/14d age, survived bake window, OSV, trustPolicy, Actions SHA, # expires:).
+  repo-audit --repo <owner/repo> [--local-dir <dir>]
+      Audits GitHub branch/tag rulesets, Actions hardening, security features, Dependabot cooldowns, and zero CI signing keys.
 `;
 
 function flag(args: string[], name: string): string | undefined {
@@ -274,6 +305,160 @@ export async function main(argv: string[]): Promise<number> {
           return 0;
         }
         throw new UsageError("mac-keychain needs setup or cleanup.");
+      }
+      case "provision-update-keys": {
+        const outDir = flag(args, "--out");
+        if (!outDir) throw new UsageError("provision-update-keys needs --out <dir>.");
+        const passphrase = flag(args, "--passphrase") ?? process.env.MINNEX_OFFLINE_VAULT_PASSPHRASE;
+        if (!passphrase) throw new UsageError("provision-update-keys needs --passphrase or MINNEX_OFFLINE_VAULT_PASSPHRASE.");
+        const provisioned = provisionUpdateKeys({
+          outDir: path.resolve(outDir),
+          rootKeyId: flag(args, "--root-key-id"),
+          releaseKeyId: flag(args, "--release-key-id"),
+          offlineVaultPassphrase: passphrase,
+          log: out,
+        });
+        out(`Public Cold Root anchor written to ${provisioned.files.publicAnchor}`);
+        out(`Release certificate written to ${provisioned.files.releaseCert}`);
+        out(`Initial revocations ledger written to ${provisioned.files.revocations}`);
+        return 0;
+      }
+      case "store-op-token": {
+        if (args.includes("--clear")) {
+          const removed = await clearOpServiceAccountToken();
+          out(removed ? "Cleared OP_SERVICE_ACCOUNT_TOKEN from OS credential store." : "No stored OP_SERVICE_ACCOUNT_TOKEN found.");
+          return 0;
+        }
+        const token = flag(args, "--token") ?? process.env.OP_SERVICE_ACCOUNT_TOKEN;
+        if (!token) throw new UsageError("store-op-token needs --token <str>, OP_SERVICE_ACCOUNT_TOKEN, or --clear.");
+        const stored = await storeOpServiceAccountToken(token);
+        out(`Stored OP_SERVICE_ACCOUNT_TOKEN at ${stored.location}`);
+        return 0;
+      }
+      case "sign-release": {
+        if (args.includes("--store-op-token")) {
+          const token = flag(args, "--token") ?? process.env.OP_SERVICE_ACCOUNT_TOKEN;
+          if (!token) throw new UsageError("sign-release --store-op-token needs OP_SERVICE_ACCOUNT_TOKEN or --token <str>.");
+          const stored = await storeOpServiceAccountToken(token);
+          out(`Stored OP_SERVICE_ACCOUNT_TOKEN at ${stored.location}`);
+          return 0;
+        }
+        const unsignedFile = flag(args, "--unsigned");
+        const outFile = flag(args, "--out");
+        if (!unsignedFile || !outFile) throw new UsageError("sign-release needs --unsigned <file> --out <file>.");
+        const unsignedFeed = JSON.parse(readFileSync(path.resolve(unsignedFile), "utf8")) as Omit<
+          UpdateFeedDocumentUnsigned,
+          "signingCert"
+        > & { signingCert?: ReleaseSigningCert };
+        const manifestFile = flag(args, "--manifest");
+        const checksumsFile = flag(args, "--checksums");
+        const certFile = flag(args, "--cert");
+        const anchorFile = flag(args, "--trust-anchor");
+        const minSeqRaw = flag(args, "--min-seq");
+        const minFeedSequence = minSeqRaw !== undefined ? Number(minSeqRaw) : undefined;
+        if (minFeedSequence !== undefined && (!Number.isInteger(minFeedSequence) || minFeedSequence < 1)) {
+          throw new UsageError("--min-seq must be a positive integer.");
+        }
+        const trustAnchors = anchorFile
+          ? ([JSON.parse(readFileSync(path.resolve(anchorFile), "utf8"))] as ColdRootTrustAnchor[])
+          : undefined;
+        const result = await signReleaseFeed({
+          unsignedFeed,
+          expectedReleaseManifest: manifestFile ? JSON.parse(readFileSync(path.resolve(manifestFile), "utf8")) : undefined,
+          sha256SumsText: checksumsFile ? readFileSync(path.resolve(checksumsFile), "utf8") : undefined,
+          signingCert: certFile ? (JSON.parse(readFileSync(path.resolve(certFile), "utf8")) as ReleaseSigningCert) : undefined,
+          minFeedSequence,
+          trustAnchors,
+          outFile: path.resolve(outFile),
+          custody: {
+            vault: flag(args, "--vault"),
+            item: flag(args, "--item"),
+            interactive: args.includes("--interactive") ? true : undefined,
+            offlineVaultPath: flag(args, "--offline-vault"),
+            passphrase: flag(args, "--passphrase"),
+            log: out,
+          },
+        });
+        out(`Signed ${result.feed.app} feed sequence ${result.feed.feedSequence} via Tier ${result.tier} -> ${result.outFile}`);
+        return 0;
+      }
+      case "revoke-signing-key": {
+        const issuerRootKeyId = flag(args, "--issuer");
+        const keyIdToRevoke = flag(args, "--revoke");
+        const reason = flag(args, "--reason") as RevocationReason | undefined;
+        const outFile = flag(args, "--out");
+        if (!issuerRootKeyId || !keyIdToRevoke || !reason || !outFile) {
+          throw new UsageError("revoke-signing-key needs --issuer <root-key-id> --revoke <key-id> --reason <reason> --out <file>.");
+        }
+        const prevFile = flag(args, "--previous");
+        const anchorFile = flag(args, "--trust-anchor");
+        const result = await revokeSigningKey({
+          issuerRootKeyId,
+          keyIdToRevoke,
+          reason,
+          previousRevocations: prevFile
+            ? (JSON.parse(readFileSync(path.resolve(prevFile), "utf8")) as KeyRevocationList)
+            : null,
+          trustAnchors: anchorFile
+            ? ([JSON.parse(readFileSync(path.resolve(anchorFile), "utf8"))] as ColdRootTrustAnchor[])
+            : undefined,
+          outFile: path.resolve(outFile),
+          custody: {
+            vault: flag(args, "--vault"),
+            item: flag(args, "--item"),
+            interactive: args.includes("--interactive") ? true : undefined,
+            offlineVaultPath: flag(args, "--offline-vault"),
+            passphrase: flag(args, "--passphrase"),
+            log: out,
+          },
+        });
+        out(`Signed revocations sequence ${result.revocations.sequence} via Tier ${result.tier} -> ${result.outFile}`);
+        return 0;
+      }
+      case "release-check": {
+        const tag = flag(args, "--tag") ?? releaseTagFromEnv() ?? undefined;
+        if (!tag) throw new UsageError("release-check needs --tag <vX.Y.Z> (or MINNEX_RELEASE_TAG).");
+        const result = await runReleaseCheck({
+          repoDir: flag(args, "--repo") ?? process.cwd(),
+          tag,
+          baseRef: flag(args, "--base-ref"),
+          appDir: flag(args, "--app-dir"),
+        });
+        for (const w of result.warnings) out(`WARN: ${w}`);
+        if (!result.ok) {
+          for (const e of result.errors) process.stderr.write(`ERROR: ${e}\n`);
+          return 1;
+        }
+        out(`release-check ${result.tag} OK${result.baseRef ? ` (diffed against ${result.baseRef})` : ""}`);
+        return 0;
+      }
+      case "dep-check": {
+        const result = await runDepCheck({
+          repoDir: flag(args, "--repo") ?? process.cwd(),
+          baseRef: flag(args, "--base-ref"),
+        });
+        for (const w of result.warnings) out(`WARN: ${w}`);
+        if (!result.ok) {
+          for (const e of result.errors) process.stderr.write(`ERROR: ${e}\n`);
+          return 1;
+        }
+        out(`dep-check OK (${result.evaluatedPackages.length} changed package(s) evaluated).`);
+        return 0;
+      }
+      case "repo-audit": {
+        const repo = flag(args, "--repo");
+        if (!repo) throw new UsageError("repo-audit needs --repo <owner/repo>.");
+        const result = await runRepoAudit({
+          repo,
+          localDir: flag(args, "--local-dir"),
+        });
+        for (const w of result.warnings) out(`WARN: ${w}`);
+        if (!result.ok) {
+          for (const e of result.errors) process.stderr.write(`ERROR: ${e}\n`);
+          return 1;
+        }
+        out(`repo-audit ${result.repo} OK (${Object.keys(result.checks).length} controls verified).`);
+        return 0;
       }
       case undefined:
       case "help":

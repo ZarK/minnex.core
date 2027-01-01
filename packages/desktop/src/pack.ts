@@ -402,7 +402,8 @@ export async function pack(options: PackOptions): Promise<PackResult> {
   let updateFiles: string[] | undefined;
   if (builder.updates) {
     // The installers keep their names after the rename above, so the update file lists the files that are there.
-    updateFiles = checkUpdateFiles(release, version, process.platform, arch);
+    const emitMacZip = process.platform === "darwin" && (builder.macZip === true || (builder.macZip !== false && Boolean(macIdentity)));
+    updateFiles = checkUpdateFiles(release, version, process.platform, arch, { macZip: emitMacZip });
     writeFileSync(path.join(release, "UPDATE-FILES.txt"), updateFiles.map((name) => `${name}\n`).join(""));
     log(`Checked ${updateFiles.length} update files against the installers: ${updateFiles.join(", ") || "none on this platform"}`);
   }
