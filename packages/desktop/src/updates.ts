@@ -70,6 +70,7 @@ export interface UpdaterLike {
   autoInstallOnAppQuit: boolean;
   allowPrerelease: boolean;
   allowDowngrade: boolean;
+  requestHeaders?: Record<string, string> | null;
   setFeedURL(feed: unknown): void;
   checkForUpdates(): Promise<{ isUpdateAvailable?: boolean; updateInfo: { version: string } } | null>;
   downloadUpdate(): Promise<unknown>;
@@ -738,7 +739,12 @@ interface FetchedPinnedDocument {
 
 async function fetchPinnedUpdateDocument(
   urlString: string,
-  options: { fetchFn?: typeof fetch; allowLoopbackHttp?: boolean; timeoutMs?: number } = {},
+  options: {
+    fetchFn?: typeof fetch;
+    allowLoopbackHttp?: boolean;
+    timeoutMs?: number;
+    initialRequestHeaders?: Readonly<Record<string, string>>;
+  } = {},
 ): Promise<{ ok: true; doc: FetchedPinnedDocument } | { ok: false; code: string; reason: string }> {
   const allowLoopbackHttp = options.allowLoopbackHttp === true;
   let initialUrl: URL;
@@ -763,7 +769,7 @@ async function fetchPinnedUpdateDocument(
       response = await fetchFn(currentUrl.href, {
         method: "GET",
         redirect: "manual",
-        headers: { accept: "application/json" },
+        headers: { accept: "application/json", ...(hop === 0 ? options.initialRequestHeaders : {}) },
         signal: controller.signal,
       });
     } catch (error) {
@@ -1084,7 +1090,14 @@ export async function authorizeSignedDesktopUpdate(
   }
 
   // Step 3: Fetch pinned minnex-update.json and bind exact raw bytes + sequence to timestamp.json.
-  const feedFetch = await fetchPinnedUpdateDocument(feedUrl, fetchOpts);
+  const feedFetch = await fetchPinnedUpdateDocument(feedUrl, {
+    ...fetchOpts,
+    initialRequestHeaders: {
+      "x-minnex-version": input.version,
+      "x-minnex-target": signed.target,
+      "x-minnex-initial": currentState.initialCheckSent ? "0" : "1",
+    },
+  });
   if (!feedFetch.ok) {
     return {
       ok: false,
@@ -1453,6 +1466,9 @@ export class UpdateController {
     this.offlineOnly = offlineOnly;
     if (offlineOnly || this.isStage0()) {
       this.options.updater.autoInstallOnAppQuit = false;
+      if (this.options.updater.requestHeaders != null) {
+        this.options.updater.requestHeaders = null;
+      }
       if (this.timer !== null) (this.options.clearTimer ?? clearTimeout)(this.timer as never);
       this.timer = null;
       this.log("Offline-only mode is on; update polling is disabled.");
@@ -1715,6 +1731,9 @@ export class UpdateController {
       // Query provider and require exact version parity with the signed plan before downloading.
       updater.allowPrerelease = channelOfVersion(plan.targetVersion) === "beta";
       updater.autoInstallOnAppQuit = false;
+      if (this.options.updater.requestHeaders != null) {
+        this.options.updater.requestHeaders = null;
+      }
       const providerResult = await updater.checkForUpdates();
       if (!this.isEffectivelyEnabled()) {
         updater.autoInstallOnAppQuit = false;
@@ -1735,7 +1754,18 @@ export class UpdateController {
       updater.autoInstallOnAppQuit = false;
       this.lastDownloadedFileFromEvent = null;
 
-      const downloadResult = await updater.downloadUpdate();
+      if (!this.isEffectivelyEnabled()) {
+        updater.autoInstallOnAppQuit = false;
+        return this.currentState;
+      }
+      if (this.effectiveSigned && !this.offlineOnly && !this.isStage0()) {
+        this.options.updater.requestHeaders = {
+          "x-minnex-from-version": this.options.version,
+          "x-minnex-target": this.effectiveSigned.target,
+        };
+      }
+
+      const downloadResult = await this.options.updater.downloadUpdate();
       if (!this.isEffectivelyEnabled()) {
         updater.autoInstallOnAppQuit = false;
         return this.currentState;
