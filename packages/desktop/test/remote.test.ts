@@ -67,8 +67,13 @@ function derSet(...items: Buffer[]): Buffer {
 }
 
 function derInt(value: Buffer): Buffer {
-  const needsZero = value.length === 0 || (value[0]! & 0x80) !== 0;
-  return derTag(0x02, needsZero ? Buffer.concat([Buffer.from([0]), value]) : value);
+  let start = 0;
+  while (start < value.length - 1 && value[start] === 0 && (value[start + 1]! & 0x80) === 0) {
+    start += 1;
+  }
+  const trimmed = value.subarray(start);
+  const needsZero = trimmed.length === 0 || (trimmed[0]! & 0x80) !== 0;
+  return derTag(0x02, needsZero ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed);
 }
 
 function derOid(oid: number[]): Buffer {
