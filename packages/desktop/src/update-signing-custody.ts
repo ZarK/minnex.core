@@ -1464,8 +1464,10 @@ const EXECUTABLE_ARTIFACT_EXTS = [
 ];
 
 const SOURCE_ARCHIVE_EXT_RE = /\.(?:tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|zip)$/i;
-const SOURCE_ARCHIVE_TOKEN_RE = /(?:^|[-_.])(?:lgpl|sources?)(?:[-_.]|$)/i;
-const PLATFORM_ARCH_INSTALLER_RE = /-(?:windows|macos|linux|win|osx|darwin)-(?:x64|arm64|amd64|x86_64|aarch64)\./i;
+const LGPL_ARCHIVE_TOKEN_RE = /(?:^|[-_.])lgpl(?:[-_.]|$)/i;
+const SOURCE_SUFFIX_ARCHIVE_RE = /-sources?\.(?:tar\.gz|tar\.xz|tgz|zip)$/i;
+const PLATFORM_ARCH_INSTALLER_RE =
+  /(?:-(?:windows|macos|linux|win|osx|darwin)-(?:x64|arm64|amd64|x86_64|aarch64)|-(?:x64|arm64|amd64|x86_64|aarch64)-(?:windows|macos|linux|win|osx|darwin))(?:[-.]|$)/i;
 
 /**
  * Classifies whether a release filename in `SHA256SUMS.txt` is an executable installer/package
@@ -1488,13 +1490,13 @@ export function isExecutableArtifactFilename(filename: string): boolean {
   ) {
     return false;
   }
-  if (
-    !PLATFORM_ARCH_INSTALLER_RE.test(base) &&
-    !lower.endsWith(".pkg.tar.zst") &&
-    SOURCE_ARCHIVE_EXT_RE.test(lower) &&
-    SOURCE_ARCHIVE_TOKEN_RE.test(base)
-  ) {
-    return false;
+  if (!PLATFORM_ARCH_INSTALLER_RE.test(base) && !lower.endsWith(".pkg.tar.zst")) {
+    if (SOURCE_SUFFIX_ARCHIVE_RE.test(base)) {
+      return false;
+    }
+    if (SOURCE_ARCHIVE_EXT_RE.test(lower) && LGPL_ARCHIVE_TOKEN_RE.test(base)) {
+      return false;
+    }
   }
   return EXECUTABLE_ARTIFACT_EXTS.some((ext) => lower.endsWith(ext));
 }
@@ -1595,7 +1597,7 @@ function inspectChecksummedArtifactFile(
       if (blockmapExpectedSum === undefined) {
         throw new Error(`Missing SHA256SUMS.txt entry for declared blockmap "${blockmapName}".`);
       }
-      if (bmExpectedSumMismatch(blockmapExpectedSum, bmSha)) {
+      if (blockmapExpectedSum !== bmSha) {
         throw new Error(
           `Blockmap "${blockmapName}" recomputed sha256 (${bmSha}) disagrees with SHA256SUMS.txt (${blockmapExpectedSum}).`,
         );
@@ -1605,10 +1607,6 @@ function inspectChecksummedArtifactFile(
   }
 
   return cached;
-}
-
-function bmExpectedSumMismatch(expected: string, actual: string): boolean {
-  return expected !== actual;
 }
 
 export interface CollectSiblingReleaseArtifactsOptions {

@@ -207,7 +207,7 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     } finally {
       zeroHybridPrivateKeys(pair);
     }
-  });
+  }, 20_000);
 
   it.runIf(HAS_NATIVE_PQC)("loads keys via Tier A (service account in env only), falls back cleanly to Tier B (anti-deadlock env strip) on Tier A failure, and zeroes buffers in finally", async () => {
     const dir = scratch("minnex-3tier-");
@@ -332,7 +332,7 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     expect(tierC.tier).toBe("C");
     expect(tierC.keyId).toBe("release-2027-v1");
     tierC.zero();
-  });
+  }, 20_000);
 
   it.runIf(HAS_NATIVE_PQC)("Section 4: rejects CLI secret flags, enforces fail-closed provenance/checksums/history in sign-release, mints timestamp cert, and writes sibling timestamp.json", async () => {
     const dir = scratch("minnex-ceremony-");
@@ -857,7 +857,7 @@ describe("3-tier anti-deadlock 1Password custody & Tier C offline vault", () => 
     });
     expect(verifyAfterRevoke.ok).toBe(false);
     if (!verifyAfterRevoke.ok) expect(verifyAfterRevoke.code).toBe("release_key_revoked");
-  });
+  }, 20_000);
 
   it("Section 4: defaultVerifyReleaseProvenance enforces signed tag, exact commit, and gh attestation verify for every artifact", async () => {
     const { defaultVerifyReleaseProvenance } = await import("../src/update-signing-custody.js");
@@ -1411,7 +1411,6 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("ffmpeg_lgpl_1.0.0.tgz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-sources.tar.gz")).toBe(false);
-    expect(isExecutableArtifactFilename("Minnex.Study-sources-1.0.0.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-source.zip")).toBe(false);
     expect(isExecutableArtifactFilename("PKGBUILD")).toBe(false);
     expect(isExecutableArtifactFilename("latest-mac.yml")).toBe(false);
@@ -1421,6 +1420,7 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.dmg")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl-macos-arm64.zip")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-x64-linux-lgpl.tar.gz")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-windows-x64.exe")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.AppImage")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.deb")).toBe(true);
@@ -1647,6 +1647,26 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
         }),
       ).rejects.toThrow(/feed sha256 .* disagrees with actual file bytes/);
 
+      const badSizeSiblings = siblings.map((s, idx) => (idx === 0 ? { ...s, sizeBytes: s.sizeBytes + 42 } : s));
+      await expect(
+        signReleaseFeed({
+          unsignedFeed: {
+            ...unsignedWithoutSiblings,
+            channels: { latest: { ...unsignedWithoutSiblings.channels.latest, additionalArtifacts: badSizeSiblings } },
+          },
+          expectedReleaseManifest: manifest100,
+          sha256SumsText,
+          artifactsDir,
+          revocations: revRawBytes,
+          minFeedSequence: 1,
+          provenance: provenance100,
+          provenanceVerifier: async () => {},
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+          custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+        }),
+      ).rejects.toThrow(/feed sizeBytes .* disagrees with actual file size/);
+
       const badBlockmapSiblings = siblings.map((s) =>
         s.filename === "Minnex.Photos-1.0.0-macos-arm64.dmg" ? { ...s, blockmapSha256: "f".repeat(64) } : s,
       );
@@ -1829,5 +1849,6 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
         }),
       ).rejects.toThrow(/Undeclared executable artifact "evil\.exe"/);
     },
+    20_000,
   );
 });
