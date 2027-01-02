@@ -692,13 +692,39 @@ describe("Zero-Trust schema strictness, pairing URL hygiene, and edge cases", ()
       }
     }
 
-    // Malformed percent-encoding, NUL/control chars, and backslashes fail closed (400 invalid_input & isHostAdminPath === true).
+    // Legitimate paths containing percent-encoded literal "%" (e.g. "100%-complete.md", "50% off.md") remain allowed.
+    for (const validPercentPath of ["/api/notes/100%25-complete.md", "/api/notes/50%25%20off.md"]) {
+      expect(isHostAdminPath("study", "GET", validPercentPath), validPercentPath).toBe(false);
+      expect(
+        authorizeInboundRequest(
+          {
+            boundary: "gateway",
+            isHttps: true,
+            authMethod: "app-cookie",
+            method: "GET",
+            app: "study",
+            libraryId: null,
+            subPath: validPercentPath,
+          },
+          policy,
+          studyEditor,
+          "2027-01-01T12:00:00Z",
+        ),
+        validPercentPath,
+      ).toMatchObject({ allowed: true, scope: "app:edit" });
+    }
+
+    // Malformed percent-encoding, NUL/control chars, double-encoded bad UTF-8/NUL, and backslashes fail closed (400 invalid_input & isHostAdminPath === true).
     for (const badPath of [
       "/api/app/network/%ZZ",
+      "/api/app/network/access%",
       "/api/app/network/access%00",
+      "/api/%2500",
+      "/api/%25c0%25af",
       "/api/app/network/access%0a",
       "/api/app\\network\\access",
       "/api/app/network/%5caccess",
+      "/api/app/network/%255caccess",
       "/api/photos\u0000/bad",
     ]) {
       expect(isHostAdminPath("photos", "GET", badPath), badPath).toBe(true);

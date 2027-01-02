@@ -80,6 +80,7 @@ const RESERVED_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const CONTROL_OR_BACKSLASH_RE = /[\x00-\x1f\x7f\\]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const PERCENT_ESCAPE_RE = /%[0-9a-fA-F]{2}/;
+const PERCENT_ESCAPE_RUN_RE = /(?:%[0-9a-fA-F]{2})+/g;
 const MALFORMED_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
 
 // ---------- Schema Types ----------
@@ -875,22 +876,39 @@ function canonicalizeSubPath(rawSubPath: unknown): { ok: true; path: string } | 
   if (CONTROL_OR_BACKSLASH_RE.test(rawPath)) return { ok: false };
   if (!rawPath) return { ok: true, path: "/" };
 
+  // Pass 0: validate wire percent-encoding strictly before decoding once.
+  if (MALFORMED_PERCENT_RE.test(rawPath)) return { ok: false };
   let decoded = rawPath;
-  const MAX_DECODE_PASSES = 3;
-  for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
-    if (MALFORMED_PERCENT_RE.test(decoded)) return { ok: false };
-    if (!PERCENT_ESCAPE_RE.test(decoded)) break;
-    let next: string;
+  if (PERCENT_ESCAPE_RE.test(decoded)) {
     try {
-      next = decodeURIComponent(decoded);
+      decoded = decodeURIComponent(decoded);
     } catch {
       return { ok: false };
     }
+    if (CONTROL_OR_BACKSLASH_RE.test(decoded)) return { ok: false };
+  }
+
+  // Subsequent passes: decode only contiguous %XX byte runs as strict UTF-8 so benign decoded
+  // literal "%" characters (e.g. "100%25-complete.md" -> "100%-complete.md") remain valid while
+  // double-encoded bypasses (%2561, %2500, %255c, %25c0%25af) are still caught and fail closed.
+  const MAX_DECODE_PASSES = 3;
+  for (let pass = 1; pass < MAX_DECODE_PASSES; pass++) {
+    if (!PERCENT_ESCAPE_RE.test(decoded)) break;
+    let failed = false;
+    const next = decoded.replace(PERCENT_ESCAPE_RUN_RE, (run) => {
+      try {
+        return decodeURIComponent(run);
+      } catch {
+        failed = true;
+        return run;
+      }
+    });
+    if (failed) return { ok: false };
     if (CONTROL_OR_BACKSLASH_RE.test(next)) return { ok: false };
     if (next === decoded) break;
     decoded = next;
   }
-  if (MALFORMED_PERCENT_RE.test(decoded) || PERCENT_ESCAPE_RE.test(decoded)) {
+  if (PERCENT_ESCAPE_RE.test(decoded)) {
     return { ok: false };
   }
   if (CONTROL_OR_BACKSLASH_RE.test(decoded)) return { ok: false };
@@ -938,15 +956,7 @@ function isAllowedWhilePeerListenerPaused(app: string, method: string, subPath: 
   return false;
 }
 
-/**
- * Determines whether `(app, method, subPath)` is a host-administration route that remote viewers
- * must NEVER reach even when holding an `app:edit` grant.
- * Fails closed (`true`) if `subPath` contains malformed percent-encoding, NUL/control characters, or backslashes.
- */
-export function isHostAdminPath(app: string, method: string, subPath: string): boolean {
-  const canonical = canonicalizeSubPath(subPath);
-  if (!canonical.ok) return true;
-  const normalizedPath = canonical.path;
+function isHostAdminCanonicalPath(app: string, method: string, normalizedPath: string): boolean {
   const lower = normalizedPath.toLowerCase();
   const upper = method.toUpperCase();
   const safe = upper === "GET" || upper === "HEAD" || upper === "OPTIONS";
@@ -1012,6 +1022,17 @@ export function isHostAdminPath(app: string, method: string, subPath: string): b
     return true;
   }
   return false;
+}
+
+/**
+ * Determines whether `(app, method, subPath)` is a host-administration route that remote viewers
+ * must NEVER reach even when holding an `app:edit` grant.
+ * Fails closed (`true`) if `subPath` contains malformed percent-encoding, NUL/control characters, or backslashes.
+ */
+export function isHostAdminPath(app: string, method: string, subPath: string): boolean {
+  const canonical = canonicalizeSubPath(subPath);
+  if (!canonical.ok) return true;
+  return isHostAdminCanonicalPath(app, method, canonical.path);
 }
 
 function isGrantActive(grant: { expiresAt?: string | null }, nowMs: number): boolean {
@@ -1250,7 +1271,7 @@ export function authorizeInboundRequest(
       code: libraryId ? "library_sharing_disabled" : "app_sharing_disabled",
     };
   }
-  if (isHostAdminPath(ctx.app, method, subPath)) {
+  if (isHostAdminCanonicalPath(ctx.app, method, subPath)) {
     return { allowed: false, status: 403, code: "device_scope_forbidden" };
   }
 
