@@ -217,6 +217,10 @@ export interface CreateMigrationSnapshotOptions {
   fromVersion: string;
   toVersion: string;
   snapshotName?: string;
+  /** Optional state directory path so control files (journal, locks) are excluded when stateDir coincides with or sits under dataDir. */
+  stateDir?: string;
+  /** Optional logs directory path so rollback logs are excluded when logsDir coincides with or sits under dataDir. */
+  logsDir?: string;
   closeConnections?: () => void | Promise<void>;
   checkpointDatabase?: SqliteCheckpointFn;
   signal?: AbortSignal;
@@ -976,10 +980,22 @@ interface ProtectedControlDirs {
   logsDir?: string;
 }
 
+function canonicalizePathForCompare(target: string): string {
+  const abs = path.resolve(target);
+  try {
+    return fsSync.realpathSync(abs);
+  } catch {
+    const parent = path.dirname(abs);
+    if (parent === abs) return abs;
+    return path.join(canonicalizePathForCompare(parent), path.basename(abs));
+  }
+}
+
 function buildProtectedControlMatcher(
   absDataDir: string,
   protectedDirs?: ProtectedControlDirs,
 ): { isProtectedFile(rel: string): boolean; isProtectedDir(rel: string): boolean } {
+  const canonicalDataDir = canonicalizePathForCompare(absDataDir);
   const protectedSubtrees: string[] = [];
   const protectedAncestorDirs = new Set<string>();
   let stateSameAsData = false;
@@ -987,8 +1003,8 @@ function buildProtectedControlMatcher(
 
   const registerDir = (dirPath: string | undefined, kind: "state" | "logs") => {
     if (!dirPath) return;
-    const absTarget = path.resolve(dirPath);
-    const relRaw = path.relative(absDataDir, absTarget);
+    const canonicalTarget = canonicalizePathForCompare(dirPath);
+    const relRaw = path.relative(canonicalDataDir, canonicalTarget);
     if (relRaw === "") {
       if (kind === "state") stateSameAsData = true;
       else logsSameAsData = true;
@@ -1012,12 +1028,12 @@ function buildProtectedControlMatcher(
   const isReservedControlFile = (rel: string): boolean =>
     rel === MIGRATION_JOURNAL_FILENAME ||
     rel.startsWith(`${MIGRATION_JOURNAL_FILENAME}.`) ||
-    rel === "migration.lock";
+    rel === "migration.lock" ||
+    /^locks\/[0-9a-f]{16}\.lock(?:\.stale-.*)?$/.test(rel);
 
   const isProtectedFile = (rel: string): boolean => {
     if (isReservedControlFile(rel)) return true;
     if (isInProtectedSubtree(rel)) return true;
-    if (stateSameAsData && /^locks\/[0-9a-f]{16}\.lock(?:\.stale-.*)?$/.test(rel)) return true;
     if (logsSameAsData && /^migration-rollback-.*\.log$/.test(rel)) return true;
     return false;
   };
@@ -1646,7 +1662,13 @@ export async function createMigrationSnapshot(
 
   assertNotCancelled(options.signal);
 
-  const targets = await resolveBackupTargets(options.dataDir, contract);
+  const control = buildProtectedControlMatcher(path.resolve(options.dataDir), {
+    stateDir: options.stateDir,
+    logsDir: options.logsDir,
+  });
+  const targets = (await resolveBackupTargets(options.dataDir, contract)).filter(
+    (t) => !control.isProtectedFile(t.relativePath),
+  );
   const totalBytes = targets.reduce((sum, t) => sum + t.sizeBytes, 0);
   const maxSingleFileBytes = targets.reduce((max, t) => Math.max(max, t.sizeBytes), 0);
   const backupsDir = migrationBackupsDir(options.dataDir);
@@ -1690,6 +1712,8 @@ export async function createMigrationSnapshot(
     progressIntervalMs: options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS,
     ops,
     now,
+    stateDir: options.stateDir,
+    logsDir: options.logsDir,
   });
 
   return {
@@ -1810,6 +1834,7 @@ export async function restoreMigrationSnapshot(
   // (preserving pre-existing empty directories, untouched pre-existing non-backed-up files, and control files).
   // Falls back to contract-based managed cleanup for legacy manifests without preMigrationInventory.
   const protectedDirs: ProtectedControlDirs = { stateDir: options.stateDir, logsDir: options.logsDir };
+  const restoreControl = buildProtectedControlMatcher(path.resolve(options.dataDir), protectedDirs);
   if (manifest.preMigrationInventory !== undefined) {
     await removeExtraneousFromInventory(
       options.dataDir,
@@ -1825,6 +1850,7 @@ export async function restoreMigrationSnapshot(
 
   for (let i = 0; i < manifest.files.length; i++) {
     const entry = manifest.files[i]!;
+    if (restoreControl.isProtectedFile(entry.relativePath)) continue;
     const relParts = entry.relativePath.split("/");
     const srcPath = path.join(options.snapshotDir, ...relParts);
     const dstPath = path.join(options.dataDir, ...relParts);
@@ -2080,8 +2106,15 @@ export async function runGuardedMigration(options: RunGuardedMigrationOptions): 
 
     assertNotCancelled(options.signal);
 
-    // Resolve targets and compute pre-migration schema versions.
-    const targets = await resolveBackupTargets(options.paths.data, contract);
+    // Resolve targets and compute pre-migration schema versions, excluding live control files
+    // (migration-journal.json, locks/<hash>.lock, stateDir/**, logsDir/**) so rollback never overwrites them.
+    const control = buildProtectedControlMatcher(path.resolve(options.paths.data), {
+      stateDir: options.paths.state,
+      logsDir: options.paths.logs,
+    });
+    const targets = (await resolveBackupTargets(options.paths.data, contract)).filter(
+      (t) => !control.isProtectedFile(t.relativePath),
+    );
     const totalBytes = targets.reduce((sum, t) => sum + t.sizeBytes, 0);
     const maxSingleFileBytes = targets.reduce((max, t) => Math.max(max, t.sizeBytes), 0);
 

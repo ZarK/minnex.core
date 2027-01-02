@@ -1315,6 +1315,84 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     expect(fsSync.existsSync(path.join(sharedDir, "extra.bin"))).toBe(false);
     expect(fsSync.existsSync(path.join(sharedDir, "migration.lock"))).toBe(true);
     expect(fsSync.existsSync(migrationJournalPath(sharedDir))).toBe(true);
+
+    // Live AppLock file MUST NOT have been snapshotted or left behind as a stale lock after release!
+    const locksDir = path.join(sharedDir, "locks");
+    const remainingLocks = fsSync.existsSync(locksDir) ? await fs.readdir(locksDir) : [];
+    expect(remainingLocks).toEqual([]);
+
+    // Also verify snapshot manifest excluded locks/<hash>.lock and migration-journal.json.
+    const snapshotFolder = recovered.journal!.snapshotDir;
+    const manifest = await readSnapshotManifest(snapshotManifestPath(path.join(sharedDir, ".backups", snapshotFolder)));
+    expect(manifest.files.some((f) => f.relativePath.startsWith("locks/") || f.relativePath === "migration-journal.json")).toBe(
+      false,
+    );
+  });
+
+  it("Section 5 regression (nested stateDir/logsDir inside dataDir): never snapshots or corrupts nested state/migration-journal.json across 2 consecutive migrations", async () => {
+    const dataDir = path.join(root, "section5-nested-state");
+    const nestedPaths = {
+      data: dataDir,
+      state: path.join(dataDir, "state"),
+      logs: path.join(dataDir, "logs"),
+    };
+    const dbPath = path.join(dataDir, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "V1"]]);
+    await fs.writeFile(path.join(dataDir, "note.md"), "note-v1\n");
+    await checkpointSqliteDatabase(dbPath);
+
+    const wildcardContract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // Migration 1 commits cleanly, leaving dataDir/state/migration-journal.json on disk.
+    const mig1 = await runGuardedMigration({
+      app: "study",
+      paths: nestedPaths,
+      contract: wildcardContract,
+      fromVersion: "0.9.6",
+      toVersion: "0.9.7",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir: dir }) => {
+        await fs.writeFile(path.join(dir, "note.md"), "note-v2\n");
+      },
+    });
+    expect(mig1.outcome).toBe("committed");
+    expect(fsSync.existsSync(migrationJournalPath(nestedPaths.state))).toBe(true);
+    expect(
+      mig1.manifest.files.some((f) => f.relativePath.startsWith("state/") || f.relativePath.startsWith("logs/")),
+    ).toBe(false);
+
+    // Migration 2 fails: rollback MUST NOT throw MigrationSnapshotCorruptError on state/migration-journal.json
+    // and MUST restore note.md back to note-v2 while keeping state/migration-journal.json intact!
+    const mig2 = await runGuardedMigration({
+      app: "study",
+      paths: nestedPaths,
+      contract: wildcardContract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir: dir }) => {
+        await fs.writeFile(path.join(dir, "note.md"), "note-v3-broken\n");
+        await fs.writeFile(path.join(dir, "orphan.bin"), "orphan");
+        throw new Error("Simulated migration 2 failure");
+      },
+    });
+    expect(mig2.outcome).toBe("rolled_back");
+    expect(mig2.journal.phase).toBe("rolled_back");
+    expect(
+      mig2.manifest.files.some((f) => f.relativePath.startsWith("state/") || f.relativePath.startsWith("logs/")),
+    ).toBe(false);
+    expect(await fs.readFile(path.join(dataDir, "note.md"), "utf8")).toBe("note-v2\n");
+    expect(fsSync.existsSync(path.join(dataDir, "orphan.bin"))).toBe(false);
+    expect(fsSync.existsSync(migrationJournalPath(nestedPaths.state))).toBe(true);
+    expect(mig2.rollbackLogPath && fsSync.existsSync(mig2.rollbackLogPath)).toBe(true);
   });
 
   it("Section 5 regression (superseded rollback): allows newer toVersion 0.9.9 to migrate cleanly after failed 0.9.8 while preserving auto_fallback_prev for repeated 0.9.8", async () => {
