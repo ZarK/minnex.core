@@ -1119,7 +1119,7 @@ describe("Atomic Scoped SecurityPolicyPatch & Optimistic Concurrency (applySecur
     expect(policy.outboundPeers["peer-lab"]).toBeUndefined();
     expect(policy.outboundPeers["peer-home"]?.peerGeneration).toBe(2);
 
-    // Non-permission label update on outboundPeers preserves peerGeneration 2 (and rejects regression < 2).
+    // Non-permission label update on outboundPeers omitting deniedDataCategories preserves existing deniedDataCategories & peerGeneration 2!
     policy = applySecurityPolicyPatch(policy, {
       outboundPeers: {
         "peer-home": {
@@ -1128,7 +1128,6 @@ describe("Atomic Scoped SecurityPolicyPatch & Optimistic Concurrency (applySecur
           enabled: true,
           allowedApps: ["photos"],
           allowedDataCategories: ["media_vision"],
-          deniedDataCategories: ["personal_notes"],
           peerGeneration: 1,
         },
       },
@@ -1136,6 +1135,24 @@ describe("Atomic Scoped SecurityPolicyPatch & Optimistic Concurrency (applySecur
     expect(policy.policyVersion).toBe(4);
     expect(policy.outboundPeers["peer-home"]?.peerGeneration).toBe(2);
     expect(policy.outboundPeers["peer-home"]?.label).toBe("Home Workstation Renamed");
+    expect(policy.outboundPeers["peer-home"]?.deniedDataCategories).toEqual(["personal_notes"]);
+
+    // Explicitly passing deniedDataCategories: [] clears the deny list and bumps peerGeneration 2 -> 3.
+    policy = applySecurityPolicyPatch(policy, {
+      outboundPeers: {
+        "peer-home": {
+          peerId: "peer-home",
+          label: "Home Workstation Renamed",
+          enabled: true,
+          allowedApps: ["photos"],
+          allowedDataCategories: ["media_vision"],
+          deniedDataCategories: [],
+        },
+      },
+    });
+    expect(policy.policyVersion).toBe(5);
+    expect(policy.outboundPeers["peer-home"]?.peerGeneration).toBe(3);
+    expect(policy.outboundPeers["peer-home"]?.deniedDataCategories).toEqual([]);
 
     // Reject requireHttps: false with 400 https_required.
     expect(() =>

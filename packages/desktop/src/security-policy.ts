@@ -732,12 +732,16 @@ function sameAllowlist(a: "*" | readonly string[], b: "*" | readonly string[]): 
 }
 
 /**
- * Atomically applies a scoped `SecurityPolicyPatch` onto `current` without mutating `current`
- * or clobbering unmentioned `capabilities.shareApps` / `outboundPeers` / `transport` keys.
+ * Pure in-memory scoped merge applying a `SecurityPolicyPatch` onto `current` without mutating
+ * `current` or clobbering unmentioned `capabilities.shareApps`, `outboundPeers`, or `transport` keys.
  *
  * - Rejects unknown keys and `__proto__`/`constructor`/`prototype` fail-closed with `SecurityPolicyError` (400).
- * - Enforces `expectedPolicyVersion` optimistic concurrency (`409 policy_version_conflict`).
- * - Auto-increments `shareGeneration` and `peerGeneration` when permissions change without an explicit higher generation.
+ * - Enforces `expectedPolicyVersion` optimistic concurrency (`409 policy_version_conflict`); callers must
+ *   serialize read-patch-commit under a single host lock or supply `expectedPolicyVersion`.
+ * - Auto-increments `shareGeneration` and `peerGeneration` when permissions change on an existing entry
+ *   without an explicit higher generation, and preserves an existing peer's `deniedDataCategories` when
+ *   omitted in the patch (pass `[]` explicitly to clear). Newly created or re-added entries default their
+ *   generation to `1` when omitted; consumers caching generations across deletes must also key on `policyVersion`.
  * - Validates and returns the merged `minnex.security-policy/1` document at `policyVersion: current.policyVersion + 1`.
  */
 export function applySecurityPolicyPatch(current: SecurityPolicy, rawPatch: unknown): SecurityPolicy {
@@ -975,13 +979,19 @@ export function applySecurityPolicyPatch(current: SecurityPolicy, rawPatch: unkn
             )
           : undefined;
       const prevPeer = Object.hasOwn(base.outboundPeers, peerId) ? base.outboundPeers[peerId] : undefined;
+      const effectiveDeniedCategories =
+        peerObj.deniedDataCategories !== undefined
+          ? peerObj.deniedDataCategories
+          : prevPeer?.deniedDataCategories !== undefined
+            ? [...prevPeer.deniedDataCategories]
+            : undefined;
 
       let resolvedPeerGen: number;
       if (prevPeer !== undefined) {
         const nextAllowedApps = peerObj.allowedApps;
         const nextAllowedCats = peerObj.allowedDataCategories;
-        const nextDeniedCats = Array.isArray(peerObj.deniedDataCategories)
-          ? (peerObj.deniedDataCategories as string[])
+        const nextDeniedCats = Array.isArray(effectiveDeniedCategories)
+          ? (effectiveDeniedCategories as string[])
           : [];
         const permissionsChanged =
           prevPeer.enabled !== peerObj.enabled ||
@@ -1007,6 +1017,7 @@ export function applySecurityPolicyPatch(current: SecurityPolicy, rawPatch: unkn
       Object.defineProperty(nextOutboundPeers, peerId, {
         value: {
           ...peerObj,
+          ...(effectiveDeniedCategories !== undefined ? { deniedDataCategories: effectiveDeniedCategories } : {}),
           peerGeneration: resolvedPeerGen,
         },
         enumerable: true,

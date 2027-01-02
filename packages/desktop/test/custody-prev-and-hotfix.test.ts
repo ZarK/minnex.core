@@ -1411,14 +1411,16 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("ffmpeg_lgpl_1.0.0.tgz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-sources.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("Minnex.Study-sources-1.0.0.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-source.zip")).toBe(false);
     expect(isExecutableArtifactFilename("PKGBUILD")).toBe(false);
     expect(isExecutableArtifactFilename("latest-mac.yml")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip.blockmap")).toBe(false);
 
-    // Executable formats (including rogue executables containing "lgpl" in their name) MUST return true!
+    // Executable formats (including rogue executables or platform-tuple archives containing "lgpl" in their name) MUST return true!
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.dmg")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl-macos-arm64.zip")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-windows-x64.exe")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.AppImage")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.deb")).toBe(true);
@@ -1562,6 +1564,17 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
       expect(armDmgSibling.blockmapSha256).toBe(macArmDmgBm.sha256);
       expect(armDmgSibling.blockmapUrl).toBe(`${baseUrl}/Minnex.Photos-1.0.0-macos-arm64.dmg.blockmap`);
 
+      // Direct collectSiblingReleaseArtifacts MUST fail closed if a version-matching executable in SHA256SUMS.txt is missing on disk.
+      expect(() =>
+        collectSiblingReleaseArtifacts({
+          sha256SumsText: `${sha256SumsText}${"e".repeat(64)}  Minnex.Photos-1.0.0-linux-x64.msi\n`,
+          artifactsDir,
+          primaryArtifacts,
+          downloadBaseUrl: baseUrl,
+          version: "1.0.0",
+        }),
+      ).toThrow(/not found in artifactsDir/);
+
       const manifest100: ReleaseManifest = {
         format: RELEASE_MANIFEST_FORMAT,
         app: "photos",
@@ -1612,6 +1625,49 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
           custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
         }),
       ).rejects.toThrow(/Undeclared executable artifact/);
+
+      // Negative additionalArtifacts verification: wrong sha256, wrong sizeBytes, or wrong blockmapSha256 on an additional entry MUST fail closed!
+      const badShaSiblings = siblings.map((s, idx) => (idx === 0 ? { ...s, sha256: "0".repeat(64) } : s));
+      await expect(
+        signReleaseFeed({
+          unsignedFeed: {
+            ...unsignedWithoutSiblings,
+            channels: { latest: { ...unsignedWithoutSiblings.channels.latest, additionalArtifacts: badShaSiblings } },
+          },
+          expectedReleaseManifest: manifest100,
+          sha256SumsText,
+          artifactsDir,
+          revocations: revRawBytes,
+          minFeedSequence: 1,
+          provenance: provenance100,
+          provenanceVerifier: async () => {},
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+          custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+        }),
+      ).rejects.toThrow(/feed sha256 .* disagrees with actual file bytes/);
+
+      const badBlockmapSiblings = siblings.map((s) =>
+        s.filename === "Minnex.Photos-1.0.0-macos-arm64.dmg" ? { ...s, blockmapSha256: "f".repeat(64) } : s,
+      );
+      await expect(
+        signReleaseFeed({
+          unsignedFeed: {
+            ...unsignedWithoutSiblings,
+            channels: { latest: { ...unsignedWithoutSiblings.channels.latest, additionalArtifacts: badBlockmapSiblings } },
+          },
+          expectedReleaseManifest: manifest100,
+          sha256SumsText,
+          artifactsDir,
+          revocations: revRawBytes,
+          minFeedSequence: 1,
+          provenance: provenance100,
+          provenanceVerifier: async () => {},
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+          custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+        }),
+      ).rejects.toThrow(/Blockmap .* disagrees with feed blockmapSha256/);
 
       // With explicit additionalArtifacts, signReleaseFeed attests ALL 16 executables (6 primary + 10 additional) and verifies cleanly!
       const attestedBasenames: string[] = [];
