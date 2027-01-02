@@ -462,7 +462,7 @@ export function updateFileName(
 
 interface DetailedUpdateFile {
   version: string;
-  files: Array<{ url: string; sha512: string; size?: number }>;
+  files: Array<{ url: string; sha512: string; size?: number; blockMapSize?: number }>;
   releaseDate?: string;
 }
 
@@ -470,12 +470,17 @@ function parseUpdateFileDetailed(text: string): DetailedUpdateFile {
   const unquote = (value: string) => value.trim().replace(/^(['"])(.*)\1$/, "$2");
   let version: string | undefined;
   let releaseDate: string | undefined;
-  const files: Array<{ url: string; sha512: string; size?: number }> = [];
-  let current: { url: string; sha512?: string; size?: number } | undefined;
+  const files: Array<{ url: string; sha512: string; size?: number; blockMapSize?: number }> = [];
+  let current: { url: string; sha512?: string; size?: number; blockMapSize?: number } | undefined;
   let inFiles = false;
   const flush = () => {
     if (current && current.sha512 !== undefined) {
-      files.push({ url: current.url, sha512: current.sha512, ...(current.size !== undefined ? { size: current.size } : {}) });
+      files.push({
+        url: current.url,
+        sha512: current.sha512,
+        ...(current.size !== undefined ? { size: current.size } : {}),
+        ...(current.blockMapSize !== undefined ? { blockMapSize: current.blockMapSize } : {}),
+      });
     }
     current = undefined;
   };
@@ -504,6 +509,11 @@ function parseUpdateFileDetailed(text: string): DetailedUpdateFile {
     const sizeMatch = /^\s+size:\s*(\d+)$/.exec(line);
     if (sizeMatch && current !== undefined) {
       current.size = Number(sizeMatch[1]!);
+      continue;
+    }
+    const blockMapSizeMatch = /^\s+blockMapSize:\s*(\d+)$/.exec(line);
+    if (blockMapSizeMatch && current !== undefined) {
+      current.blockMapSize = Number(blockMapSizeMatch[1]!);
     }
   }
   flush();
@@ -519,12 +529,14 @@ export function parseUpdateFile(text: string): { version: string; files: Array<{
 }
 
 /**
- * Merges per-architecture Windows update YAML files (for example win-x64 and win-arm64 `latest.yml`)
- * into one combined YAML listing every installer file. Rejects mismatched versions or conflicting digests.
+ * Merges per-architecture update YAML files (for example win-x64 + win-arm64 `latest.yml`, or
+ * osx-arm64 + osx-x64 `latest-mac.yml`) into one combined YAML listing every installer file.
+ * Prefers `.zip` entries for top-level `path:` when present (required by `Squirrel.Mac` / `MacUpdater`).
+ * Rejects mismatched versions or conflicting digests.
  */
 export function mergeUpdateFiles(texts: string[], expectedVersion?: string): string {
   if (texts.length === 0) throw new Error("At least one update file is required to merge.");
-  const merged = new Map<string, { url: string; sha512: string; size?: number }>();
+  const merged = new Map<string, { url: string; sha512: string; size?: number; blockMapSize?: number }>();
   let version: string | undefined = expectedVersion;
   let releaseDate: string | undefined;
   for (const text of texts) {
@@ -546,12 +558,16 @@ export function mergeUpdateFiles(texts: string[], expectedVersion?: string): str
     }
   }
   const ordered = [...merged.values()].sort((a, b) => a.url.localeCompare(b.url));
-  const primary = ordered.find((f) => f.url.includes("-x64.")) ?? ordered[0]!;
+  const candidates = ordered.some((f) => f.url.toLowerCase().endsWith(".zip"))
+    ? ordered.filter((f) => f.url.toLowerCase().endsWith(".zip"))
+    : ordered;
+  const primary = candidates.find((f) => f.url.includes("-x64.")) ?? candidates[0]!;
   const lines = [`version: ${version}`, "files:"];
   for (const entry of ordered) {
     lines.push(`  - url: ${entry.url}`);
     lines.push(`    sha512: ${entry.sha512}`);
     if (entry.size !== undefined) lines.push(`    size: ${entry.size}`);
+    if (entry.blockMapSize !== undefined) lines.push(`    blockMapSize: ${entry.blockMapSize}`);
   }
   lines.push(`path: ${primary.url}`);
   lines.push(`sha512: ${primary.sha512}`);

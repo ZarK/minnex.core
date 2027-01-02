@@ -44,6 +44,8 @@ import {
   RELEASE_MANIFEST_FORMAT,
   SIGNING_CERT_FORMAT,
   UPDATE_FEED_FORMAT,
+  parseFeedChannelHead,
+  type FeedArtifactEntry,
   type ReleaseManifest,
   type UpdateFeedDocumentUnsigned,
 } from "../src/update-schemas.js";
@@ -53,8 +55,10 @@ import {
   SCRYPT_DEFAULT_N,
   buildInteractiveOpEnv,
   clearOpServiceAccountToken,
+  collectSiblingReleaseArtifacts,
   decryptOfflineKeyBundle,
   encryptOfflineKeyBundle,
+  isExecutableArtifactFilename,
   loadOpServiceAccountToken,
   loadReleaseSigningKeys,
   mintTimestampCertificate,
@@ -1344,4 +1348,430 @@ describe("Out-of-band hybrid-PQC-verified Minnex.Node security hot-swap", () => 
       zeroHybridPrivateKeys(releasePair);
     }
   });
+});
+
+describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingReleaseArtifacts, and LGPL source tarballs)", () => {
+  it("validates FeedChannelHead.additionalArtifacts, omits key when undefined, and rejects duplicate filenames", () => {
+    const winEntry: FeedArtifactEntry = {
+      filename: "Minnex.Study-1.0.0-windows-x64.exe",
+      url: "https://minnex.app/updates/study/download/1.0.0/Minnex.Study-1.0.0-windows-x64.exe",
+      sizeBytes: 1024,
+      sha256: "a".repeat(64),
+    };
+    const debEntry: FeedArtifactEntry = {
+      filename: "Minnex.Study-1.0.0-linux-x64.deb",
+      url: "https://minnex.app/updates/study/download/1.0.0/Minnex.Study-1.0.0-linux-x64.deb",
+      sizeBytes: 2048,
+      sha256: "b".repeat(64),
+    };
+
+    const withoutAdditional = parseFeedChannelHead({
+      version: "1.0.0",
+      artifacts: { "win-x64:nsis": winEntry },
+    });
+    expect("additionalArtifacts" in withoutAdditional).toBe(false);
+
+    const withAdditional = parseFeedChannelHead({
+      version: "1.0.0",
+      artifacts: { "win-x64:nsis": winEntry },
+      additionalArtifacts: [debEntry],
+    });
+    expect(withAdditional.additionalArtifacts).toEqual([debEntry]);
+
+    // Reject duplicate filename across artifacts and additionalArtifacts.
+    expect(() =>
+      parseFeedChannelHead({
+        version: "1.0.0",
+        artifacts: { "win-x64:nsis": winEntry },
+        additionalArtifacts: [winEntry],
+      }),
+    ).toThrow(/duplicates artifact filename/);
+
+    // Reject duplicate filename within additionalArtifacts.
+    expect(() =>
+      parseFeedChannelHead({
+        version: "1.0.0",
+        artifacts: { "win-x64:nsis": winEntry },
+        additionalArtifacts: [debEntry, debEntry],
+      }),
+    ).toThrow(/duplicates artifact filename/);
+
+    // Reject non-array additionalArtifacts.
+    expect(() =>
+      parseFeedChannelHead({
+        version: "1.0.0",
+        artifacts: { "win-x64:nsis": winEntry },
+        additionalArtifacts: "not-an-array",
+      }),
+    ).toThrow(/must be an array/);
+  });
+
+  it("excludes LGPL and source-code archives from isExecutableArtifactFilename while keeping executables fail-closed", () => {
+    expect(isExecutableArtifactFilename("lgpl-sources-1.0.0.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("ffmpeg_lgpl_1.0.0.tgz")).toBe(false);
+    expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-sources.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-source.zip")).toBe(false);
+    expect(isExecutableArtifactFilename("PKGBUILD")).toBe(false);
+    expect(isExecutableArtifactFilename("latest-mac.yml")).toBe(false);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip.blockmap")).toBe(false);
+
+    // Executable formats (including rogue executables containing "lgpl" in their name) MUST return true!
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.dmg")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-windows-x64.exe")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.AppImage")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.deb")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.rpm")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-linux-x64.pkg.tar.zst")).toBe(true);
+    expect(isExecutableArtifactFilename("Minnex.Photos.Server-1.0.0-linux-x64.deb")).toBe(true);
+    expect(isExecutableArtifactFilename("evil-lgpl.exe")).toBe(true);
+    expect(isExecutableArtifactFilename("evil-lgpl.pkg.tar.zst")).toBe(true);
+  });
+
+  it.runIf(HAS_NATIVE_PQC)(
+    "signs a realistic 6-arch multi-package bundle (primary + sibling formats + headless server + LGPL tarball) with full SLSA provenance, while STILL failing closed on rogue evil.exe",
+    async () => {
+      const dir = scratch("minnex-6arch-bundle-");
+      const keysDir = path.join(dir, "keys");
+      const coldPass = "cold-root-6arch-passphrase-1";
+      const relPass = "release-6arch-passphrase-2";
+      const provisioned = provisionUpdateKeys({
+        outDir: keysDir,
+        rootKeyId: "root-2027-v1",
+        releaseKeyId: "release-2027-v1",
+        coldRootVaultPassphrase: coldPass,
+        releaseVaultPassphrase: relPass,
+        scryptN: 16384,
+      });
+
+      const now = new Date();
+      const artifactsDir = path.join(dir, "release-set");
+      mkdirSync(artifactsDir, { recursive: true });
+      const baseUrl = "https://minnex.app/updates/photos/download/1.0.0";
+
+      const checksumLines: string[] = [];
+      const writeReleaseFile = (filename: string, contents: string): { sizeBytes: number; sha256: string; sha512: string } => {
+        const buf = Buffer.from(contents, "utf8");
+        writeFileSync(path.join(artifactsDir, filename), buf);
+        const sha256 = createHash("sha256").update(buf).digest("hex");
+        const sha512 = createHash("sha512").update(buf).digest("base64");
+        checksumLines.push(`${sha256}  ${filename}`);
+        return { sizeBytes: buf.length, sha256, sha512 };
+      };
+
+      // Primary 6-arch self-update installers + blockmaps.
+      const macArmZip = writeReleaseFile("Minnex.Photos-1.0.0-macos-arm64.zip", "PK-macos-arm64-zip-1.0.0");
+      const macArmZipBm = writeReleaseFile("Minnex.Photos-1.0.0-macos-arm64.zip.blockmap", "bm-macos-arm64-zip");
+      const macX64Zip = writeReleaseFile("Minnex.Photos-1.0.0-macos-x64.zip", "PK-macos-x64-zip-1.0.0");
+      const macX64ZipBm = writeReleaseFile("Minnex.Photos-1.0.0-macos-x64.zip.blockmap", "bm-macos-x64-zip");
+      const winX64Exe = writeReleaseFile("Minnex.Photos-1.0.0-windows-x64.exe", "MZ-win-x64-exe-1.0.0");
+      const winX64ExeBm = writeReleaseFile("Minnex.Photos-1.0.0-windows-x64.exe.blockmap", "bm-win-x64-exe");
+      const winArmExe = writeReleaseFile("Minnex.Photos-1.0.0-windows-arm64.exe", "MZ-win-arm64-exe-1.0.0");
+      const winArmExeBm = writeReleaseFile("Minnex.Photos-1.0.0-windows-arm64.exe.blockmap", "bm-win-arm64-exe");
+      const linX64AppImage = writeReleaseFile("Minnex.Photos-1.0.0-linux-x64.AppImage", "ELF-linux-x64-appimage");
+      const linArmAppImage = writeReleaseFile("Minnex.Photos-1.0.0-linux-arm64.AppImage", "ELF-linux-arm64-appimage");
+
+      // Sibling distributed packages (macOS .dmg + blockmap, Linux .deb/.rpm/.pkg.tar.zst x 2 arches, headless Server packages).
+      writeReleaseFile("Minnex.Photos-1.0.0-macos-arm64.dmg", "UDIF-macos-arm64-dmg");
+      const macArmDmgBm = writeReleaseFile("Minnex.Photos-1.0.0-macos-arm64.dmg.blockmap", "bm-macos-arm64-dmg");
+      writeReleaseFile("Minnex.Photos-1.0.0-macos-x64.dmg", "UDIF-macos-x64-dmg");
+      writeReleaseFile("Minnex.Photos-1.0.0-linux-x64.deb", "DEB-linux-x64");
+      writeReleaseFile("Minnex.Photos-1.0.0-linux-x64.rpm", "RPM-linux-x64");
+      writeReleaseFile("Minnex.Photos-1.0.0-linux-x64.pkg.tar.zst", "ZST-linux-x64");
+      writeReleaseFile("Minnex.Photos-1.0.0-linux-arm64.deb", "DEB-linux-arm64");
+      writeReleaseFile("Minnex.Photos-1.0.0-linux-arm64.rpm", "RPM-linux-arm64");
+      writeReleaseFile("Minnex.Photos-1.0.0-linux-arm64.pkg.tar.zst", "ZST-linux-arm64");
+      writeReleaseFile("Minnex.Photos.Server-1.0.0-linux-x64.deb", "DEB-server-linux-x64");
+      writeReleaseFile("Minnex.Photos.Server-1.0.0-linux-arm64.tar.gz", "TGZ-server-linux-arm64");
+
+      // LGPL source archive + PKGBUILD + latest-mac.yml in SHA256SUMS.txt (non-executables).
+      writeReleaseFile("lgpl-sources-1.0.0.tar.gz", "GZIP-lgpl-ffmpeg-sources-1.0.0");
+      writeReleaseFile("PKGBUILD", "# Maintainer: Minnex Release Engineering\n");
+      writeReleaseFile("latest-mac.yml", "version: 1.0.0\n");
+
+      const sha256SumsText = `${checksumLines.join("\n")}\n`;
+
+      const primaryArtifacts: Record<string, FeedArtifactEntry> = {
+        "osx-arm64:mac-zip": {
+          filename: "Minnex.Photos-1.0.0-macos-arm64.zip",
+          url: `${baseUrl}/Minnex.Photos-1.0.0-macos-arm64.zip`,
+          sizeBytes: macArmZip.sizeBytes,
+          sha256: macArmZip.sha256,
+          blockmapUrl: `${baseUrl}/Minnex.Photos-1.0.0-macos-arm64.zip.blockmap`,
+          blockmapSha256: macArmZipBm.sha256,
+        },
+        "osx-x64:mac-zip": {
+          filename: "Minnex.Photos-1.0.0-macos-x64.zip",
+          url: `${baseUrl}/Minnex.Photos-1.0.0-macos-x64.zip`,
+          sizeBytes: macX64Zip.sizeBytes,
+          sha256: macX64Zip.sha256,
+          blockmapUrl: `${baseUrl}/Minnex.Photos-1.0.0-macos-x64.zip.blockmap`,
+          blockmapSha256: macX64ZipBm.sha256,
+        },
+        "win-x64:nsis": {
+          filename: "Minnex.Photos-1.0.0-windows-x64.exe",
+          url: `${baseUrl}/Minnex.Photos-1.0.0-windows-x64.exe`,
+          sizeBytes: winX64Exe.sizeBytes,
+          sha256: winX64Exe.sha256,
+          blockmapUrl: `${baseUrl}/Minnex.Photos-1.0.0-windows-x64.exe.blockmap`,
+          blockmapSha256: winX64ExeBm.sha256,
+        },
+        "win-arm64:nsis": {
+          filename: "Minnex.Photos-1.0.0-windows-arm64.exe",
+          url: `${baseUrl}/Minnex.Photos-1.0.0-windows-arm64.exe`,
+          sizeBytes: winArmExe.sizeBytes,
+          sha256: winArmExe.sha256,
+          blockmapUrl: `${baseUrl}/Minnex.Photos-1.0.0-windows-arm64.exe.blockmap`,
+          blockmapSha256: winArmExeBm.sha256,
+        },
+        "linux-x64:appimage": {
+          filename: "Minnex.Photos-1.0.0-linux-x64.AppImage",
+          url: `${baseUrl}/Minnex.Photos-1.0.0-linux-x64.AppImage`,
+          sizeBytes: linX64AppImage.sizeBytes,
+          sha256: linX64AppImage.sha256,
+        },
+        "linux-arm64:appimage": {
+          filename: "Minnex.Photos-1.0.0-linux-arm64.AppImage",
+          url: `${baseUrl}/Minnex.Photos-1.0.0-linux-arm64.AppImage`,
+          sizeBytes: linArmAppImage.sizeBytes,
+          sha256: linArmAppImage.sha256,
+        },
+      };
+
+      const siblings = collectSiblingReleaseArtifacts({
+        sha256SumsText,
+        artifactsDir,
+        primaryArtifacts,
+        downloadBaseUrl: `${baseUrl}/`,
+        version: "1.0.0",
+      });
+      expect(siblings.map((s) => s.filename)).toEqual([
+        "Minnex.Photos-1.0.0-linux-arm64.deb",
+        "Minnex.Photos-1.0.0-linux-arm64.pkg.tar.zst",
+        "Minnex.Photos-1.0.0-linux-arm64.rpm",
+        "Minnex.Photos-1.0.0-linux-x64.deb",
+        "Minnex.Photos-1.0.0-linux-x64.pkg.tar.zst",
+        "Minnex.Photos-1.0.0-linux-x64.rpm",
+        "Minnex.Photos-1.0.0-macos-arm64.dmg",
+        "Minnex.Photos-1.0.0-macos-x64.dmg",
+        "Minnex.Photos.Server-1.0.0-linux-arm64.tar.gz",
+        "Minnex.Photos.Server-1.0.0-linux-x64.deb",
+      ]);
+      const armDmgSibling = siblings.find((s) => s.filename === "Minnex.Photos-1.0.0-macos-arm64.dmg")!;
+      expect(armDmgSibling.blockmapSha256).toBe(macArmDmgBm.sha256);
+      expect(armDmgSibling.blockmapUrl).toBe(`${baseUrl}/Minnex.Photos-1.0.0-macos-arm64.dmg.blockmap`);
+
+      const manifest100: ReleaseManifest = {
+        format: RELEASE_MANIFEST_FORMAT,
+        app: "photos",
+        version: "1.0.0",
+        channel: "latest",
+        releasedAt: now.toISOString(),
+        category: "recommended",
+        platforms: ["all"],
+        summary: "Adds full six-architecture desktop and headless server distribution support.",
+        wireProtocolVersion: 2,
+      };
+
+      const unsignedWithoutSiblings: Omit<UpdateFeedDocumentUnsigned, "signingCert" | "feedSequence" | "expiresAt"> = {
+        format: UPDATE_FEED_FORMAT,
+        app: "photos",
+        publishedAt: now.toISOString(),
+        revocationsUrl: "https://minnex.app/updates/revocations.json",
+        channels: {
+          latest: {
+            version: "1.0.0",
+            artifacts: primaryArtifacts,
+          },
+        },
+        releases: [manifest100],
+      };
+
+      const provenance100: ReleaseProvenanceSpec = {
+        repo: "ZarK/minnex.photos",
+        commit: "a".repeat(40),
+        tag: "v1.0.0",
+        workflow: "ZarK/minnex.photos/.github/workflows/desktop-release.yml",
+      };
+      const revRawBytes = readFileSync(provisioned.files.revocations);
+
+      // Without additionalArtifacts (and without includeSiblingArtifacts), signReleaseFeed MUST fail closed on sibling executables!
+      await expect(
+        signReleaseFeed({
+          unsignedFeed: unsignedWithoutSiblings,
+          expectedReleaseManifest: manifest100,
+          sha256SumsText,
+          artifactsDir,
+          revocations: revRawBytes,
+          minFeedSequence: 1,
+          provenance: provenance100,
+          provenanceVerifier: async () => {},
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+          custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+        }),
+      ).rejects.toThrow(/Undeclared executable artifact/);
+
+      // With explicit additionalArtifacts, signReleaseFeed attests ALL 16 executables (6 primary + 10 additional) and verifies cleanly!
+      const attestedBasenames: string[] = [];
+      const signedExplicit = await signReleaseFeed({
+        unsignedFeed: {
+          ...unsignedWithoutSiblings,
+          channels: {
+            latest: {
+              ...unsignedWithoutSiblings.channels.latest,
+              additionalArtifacts: siblings,
+            },
+          },
+        },
+        expectedReleaseManifest: manifest100,
+        sha256SumsText,
+        artifactsDir,
+        revocations: revRawBytes,
+        minFeedSequence: 1,
+        provenance: provenance100,
+        provenanceVerifier: async ({ artifactPaths }) => {
+          attestedBasenames.push(...artifactPaths.map((p) => path.basename(p)));
+        },
+        trustAnchors: [provisioned.rootAnchor],
+        now,
+        custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+      });
+      expect(attestedBasenames).toHaveLength(16);
+      expect(attestedBasenames).toContain("Minnex.Photos-1.0.0-macos-arm64.dmg");
+      expect(attestedBasenames).toContain("Minnex.Photos.Server-1.0.0-linux-x64.deb");
+      expect(attestedBasenames).not.toContain("lgpl-sources-1.0.0.tar.gz");
+      expect(signedExplicit.feed.channels.latest.additionalArtifacts).toHaveLength(10);
+      expect(
+        verifyFeed(signedExplicit.feed, {
+          expectedApp: "photos",
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+        }).ok,
+      ).toBe(true);
+
+      // Tampering with an additionalArtifacts entry AFTER signing invalidates the JCS dual signature!
+      const tamperedAdditionalFeed = structuredClone(signedExplicit.feed);
+      tamperedAdditionalFeed.channels.latest.additionalArtifacts![0]!.sizeBytes += 1;
+      expect(
+        verifyFeed(tamperedAdditionalFeed, {
+          expectedApp: "photos",
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+        }).ok,
+      ).toBe(false);
+
+      // CLI sign-release --include-sibling-artifacts --download-base-url <url> populates additionalArtifacts automatically!
+      const unsignedPath = path.join(dir, "unsigned-100.json");
+      const manifestPath = path.join(dir, "v1.0.0.json");
+      const sumsPath = path.join(dir, "SHA256SUMS.txt");
+      const cliSignedPath = path.join(dir, "cli-out", "minnex-update.json");
+      writeFileSync(unsignedPath, JSON.stringify(unsignedWithoutSiblings, null, 2));
+      writeFileSync(manifestPath, JSON.stringify(manifest100, null, 2));
+      writeFileSync(sumsPath, sha256SumsText);
+
+      // Missing --download-base-url with --include-sibling-artifacts fails with exit code 2.
+      expect(
+        await cliMain([
+          "sign-release",
+          "--unsigned",
+          unsignedPath,
+          "--out",
+          cliSignedPath,
+          "--manifest",
+          manifestPath,
+          "--checksums",
+          sumsPath,
+          "--artifacts-dir",
+          artifactsDir,
+          "--revocations",
+          provisioned.files.revocations,
+          "--min-seq",
+          "1",
+          "--repo",
+          provenance100.repo,
+          "--commit",
+          provenance100.commit,
+          "--tag",
+          provenance100.tag,
+          "--workflow",
+          provenance100.workflow,
+          "--include-sibling-artifacts",
+        ]),
+      ).toBe(2);
+
+      const cliAttested: string[] = [];
+      expect(
+        await cliMain(
+          [
+            "sign-release",
+            "--unsigned",
+            unsignedPath,
+            "--out",
+            cliSignedPath,
+            "--manifest",
+            manifestPath,
+            "--checksums",
+            sumsPath,
+            "--artifacts-dir",
+            artifactsDir,
+            "--revocations",
+            provisioned.files.revocations,
+            "--min-seq",
+            "1",
+            "--repo",
+            provenance100.repo,
+            "--commit",
+            provenance100.commit,
+            "--tag",
+            provenance100.tag,
+            "--workflow",
+            provenance100.workflow,
+            "--include-sibling-artifacts",
+            "--download-base-url",
+            baseUrl,
+            "--trust-anchor",
+            provisioned.files.publicAnchor,
+            "--offline-vault",
+            provisioned.files.releaseVault,
+            "--passphrase-stdin",
+          ],
+          {
+            stdinText: `${relPass}\n`,
+            env: {},
+            provenanceVerifier: async ({ artifactPaths }) => {
+              cliAttested.push(...artifactPaths.map((p) => path.basename(p)));
+            },
+          },
+        ),
+      ).toBe(0);
+      expect(cliAttested).toHaveLength(16);
+      const cliFeed = JSON.parse(readFileSync(cliSignedPath, "utf8"));
+      expect(cliFeed.channels.latest.additionalArtifacts).toHaveLength(10);
+      expect(verifyFeed(cliFeed, { expectedApp: "photos", trustAnchors: [provisioned.rootAnchor], now }).ok).toBe(true);
+
+      // Undeclared rogue evil.exe in SHA256SUMS.txt MUST STILL fail closed even when includeSiblingArtifacts is enabled!
+      writeFileSync(path.join(artifactsDir, "evil.exe"), "MZ-rogue-payload");
+      const evilSha = createHash("sha256").update("MZ-rogue-payload").digest("hex");
+      const poisonedSums = `${sha256SumsText}${evilSha}  evil.exe\n`;
+      await expect(
+        signReleaseFeed({
+          unsignedFeed: unsignedWithoutSiblings,
+          expectedReleaseManifest: manifest100,
+          sha256SumsText: poisonedSums,
+          artifactsDir,
+          revocations: revRawBytes,
+          minFeedSequence: 1,
+          provenance: provenance100,
+          provenanceVerifier: async () => {},
+          includeSiblingArtifacts: true,
+          downloadBaseUrl: baseUrl,
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+          custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+        }),
+      ).rejects.toThrow(/Undeclared executable artifact "evil\.exe"/);
+    },
+  );
 });

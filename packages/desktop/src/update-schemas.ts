@@ -149,6 +149,7 @@ export interface FeedArtifactEntry {
 export interface FeedChannelHead {
   version: string;
   artifacts: Record<string, FeedArtifactEntry>;
+  additionalArtifacts?: FeedArtifactEntry[];
 }
 
 export interface UpdateFeedDocumentUnsigned {
@@ -717,18 +718,45 @@ function parseArtifactEntry(value: unknown, label: string): FeedArtifactEntry {
   return out;
 }
 
-function parseChannelHead(value: unknown, label: string): FeedChannelHead {
+/** Validates a channel head (version, primary target artifacts, and optional sibling additionalArtifacts). */
+export function parseFeedChannelHead(value: unknown, label = "channelHead"): FeedChannelHead {
   const obj = asPlainObject(value, label);
-  assertAllowedKeys(obj, ["version", "artifacts"], label);
+  assertAllowedKeys(obj, ["version", "artifacts", "additionalArtifacts"], label);
   if (!isValidSemver(obj.version)) {
     throw new Error(`${label}.version must be a valid semantic version.`);
   }
   const rawArtifacts = asPlainObject(obj.artifacts, `${label}.artifacts`);
   const artifacts: Record<string, FeedArtifactEntry> = {};
+  const seenFilenames = new Set<string>();
   for (const [key, entry] of Object.entries(rawArtifacts)) {
-    artifacts[key] = parseArtifactEntry(entry, `${label}.artifacts[${key}]`);
+    const parsed = parseArtifactEntry(entry, `${label}.artifacts[${key}]`);
+    if (seenFilenames.has(parsed.filename)) {
+      throw new Error(`${label}.artifacts[${key}] duplicates artifact filename "${parsed.filename}".`);
+    }
+    seenFilenames.add(parsed.filename);
+    artifacts[key] = parsed;
   }
-  return { version: obj.version, artifacts };
+
+  let additionalArtifacts: FeedArtifactEntry[] | undefined;
+  if (obj.additionalArtifacts !== undefined) {
+    if (!Array.isArray(obj.additionalArtifacts)) {
+      throw new Error(`${label}.additionalArtifacts must be an array.`);
+    }
+    additionalArtifacts = obj.additionalArtifacts.map((entry, idx) => {
+      const parsed = parseArtifactEntry(entry, `${label}.additionalArtifacts[${idx}]`);
+      if (seenFilenames.has(parsed.filename)) {
+        throw new Error(`${label}.additionalArtifacts[${idx}] duplicates artifact filename "${parsed.filename}".`);
+      }
+      seenFilenames.add(parsed.filename);
+      return parsed;
+    });
+  }
+
+  return {
+    version: obj.version,
+    artifacts,
+    ...(additionalArtifacts !== undefined ? { additionalArtifacts } : {}),
+  };
 }
 
 /** Validates a signed minnex.update-feed/1 document (minnex-update.json). */
@@ -774,8 +802,8 @@ export function parseUpdateFeedDocument(value: unknown, label = "updateFeed"): U
   const revocationsUrl = assertHttpUri(obj.revocationsUrl, `${label}.revocationsUrl`);
   const channelsObj = asPlainObject(obj.channels, `${label}.channels`);
   assertAllowedKeys(channelsObj, ["latest", "beta"], `${label}.channels`);
-  const latest = parseChannelHead(channelsObj.latest, `${label}.channels.latest`);
-  const beta = channelsObj.beta !== undefined ? parseChannelHead(channelsObj.beta, `${label}.channels.beta`) : undefined;
+  const latest = parseFeedChannelHead(channelsObj.latest, `${label}.channels.latest`);
+  const beta = channelsObj.beta !== undefined ? parseFeedChannelHead(channelsObj.beta, `${label}.channels.beta`) : undefined;
   if (!Array.isArray(obj.releases) || obj.releases.length === 0) {
     throw new Error(`${label}.releases must be a non-empty array.`);
   }

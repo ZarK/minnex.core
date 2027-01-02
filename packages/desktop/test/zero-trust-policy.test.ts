@@ -10,6 +10,8 @@ import {
   HOST_CAPABILITIES,
   PAIRING_RESPONSE_HEADERS,
   SECURITY_POLICY_FORMAT,
+  SecurityPolicyError,
+  applySecurityPolicyPatch,
   authorizeInboundRequest,
   authorizeOutboundCompute,
   buildSafePairingQrUrl,
@@ -912,5 +914,282 @@ describe("Zero-Trust schema strictness, pairing URL hygiene, and edge cases", ()
     });
     expect(unknownMigrated.migrationState).toBe("legacy-pending-confirmation");
     expect(unknownMigrated.grants).toEqual([]);
+  });
+});
+
+describe("Atomic Scoped SecurityPolicyPatch & Optimistic Concurrency (applySecurityPolicyPatch)", () => {
+  it("prevents cross-app lost updates across concurrent Photos and Study shareApps patches and enforces 409 policy_version_conflict", () => {
+    const initial = parseSecurityPolicy({
+      ...defaultSecurityPolicy(),
+      policyVersion: 1,
+      capabilities: {
+        ...defaultSecurityPolicy().capabilities,
+        shareApps: {
+          photos: {
+            enabled: true,
+            app: "photos",
+            libraryId: null,
+            allowEdits: false,
+            shareGeneration: 1,
+          },
+          study: {
+            enabled: true,
+            app: "study",
+            libraryId: null,
+            allowEdits: false,
+            shareGeneration: 1,
+          },
+        },
+      },
+    });
+
+    // 1. Photos disables shareApps.photos against expectedPolicyVersion: 1 -> policyVersion becomes 2, shareGeneration bumps to 2.
+    const afterPhotos = applySecurityPolicyPatch(initial, {
+      expectedPolicyVersion: 1,
+      capabilities: {
+        shareApps: {
+          photos: {
+            enabled: false,
+            app: "photos",
+            allowEdits: false,
+          },
+        },
+      },
+    });
+    expect(afterPhotos.policyVersion).toBe(2);
+    expect(afterPhotos.capabilities.shareApps.photos).toEqual({
+      enabled: false,
+      app: "photos",
+      libraryId: null,
+      allowEdits: false,
+      shareGeneration: 2,
+    });
+    expect(afterPhotos.capabilities.shareApps.study).toEqual({
+      enabled: true,
+      app: "study",
+      libraryId: null,
+      allowEdits: false,
+      shareGeneration: 1,
+    });
+    // Ensure input `initial` was never mutated in place.
+    expect(initial.policyVersion).toBe(1);
+    expect(initial.capabilities.shareApps.photos?.enabled).toBe(true);
+
+    // 2. Study concurrently sends a scoped patch for shareApps.study -> policyVersion becomes 3, while photos.enabled STAYS false!
+    const afterStudy = applySecurityPolicyPatch(afterPhotos, {
+      capabilities: {
+        shareApps: {
+          study: {
+            enabled: true,
+            app: "study",
+            allowEdits: true,
+          },
+        },
+      },
+    });
+    expect(afterStudy.policyVersion).toBe(3);
+    expect(afterStudy.capabilities.shareApps.photos?.enabled).toBe(false);
+    expect(afterStudy.capabilities.shareApps.photos?.shareGeneration).toBe(2);
+    expect(afterStudy.capabilities.shareApps.study).toEqual({
+      enabled: true,
+      app: "study",
+      libraryId: null,
+      allowEdits: true,
+      shareGeneration: 2,
+    });
+
+    // 3. Stale expectedPolicyVersion: 1 throws SecurityPolicyError with code "policy_version_conflict" and status 409!
+    let caughtError: unknown;
+    try {
+      applySecurityPolicyPatch(afterStudy, {
+        expectedPolicyVersion: 1,
+        capabilities: {
+          shareApps: {
+            study: {
+              enabled: false,
+              app: "study",
+              allowEdits: false,
+            },
+          },
+        },
+      });
+    } catch (err) {
+      caughtError = err;
+    }
+    expect(caughtError).toBeInstanceOf(SecurityPolicyError);
+    expect((caughtError as SecurityPolicyError).code).toBe("policy_version_conflict");
+    expect((caughtError as SecurityPolicyError).status).toBe(409);
+    expect(afterStudy.policyVersion).toBe(3);
+    expect(afterStudy.capabilities.shareApps.study?.enabled).toBe(true);
+  });
+
+  it("supports shareApps/outboundPeers deletion via null, auto-bumps generations, merges partial capabilities/transport, and rejects unknown/prototype keys fail-closed", () => {
+    let policy = applySecurityPolicyPatch(defaultSecurityPolicy(), {
+      expectedPolicyVersion: 1,
+      capabilities: {
+        sendCompute: { enabled: true },
+        acceptCompute: { enabled: true, allowedApps: ["photos", "study"], allowedDataCategories: ["media_vision"] },
+        shareApps: {
+          "photos:lib_family": {
+            enabled: true,
+            app: "photos",
+            libraryId: "lib_family",
+            allowEdits: true,
+          },
+          study: {
+            enabled: true,
+            app: "study",
+            allowEdits: false,
+          },
+        },
+        allowRemoteAdmin: { enabled: true },
+      },
+      transport: {
+        tailscaleEnabled: true,
+        bindAddress: "100.88.1.2",
+        port: 24810,
+      },
+      outboundPeers: {
+        "peer-home": {
+          peerId: "peer-home",
+          label: "Home Workstation",
+          enabled: true,
+          allowedApps: ["photos", "study"],
+          allowedDataCategories: ["media_vision", "public_corpus"],
+          peerGeneration: 1,
+        },
+        "peer-lab": {
+          peerId: "peer-lab",
+          label: "Lab Server",
+          enabled: true,
+          allowedApps: "*",
+          allowedDataCategories: ["public_corpus"],
+        },
+      },
+    });
+
+    expect(policy.policyVersion).toBe(2);
+    // sendCompute preserved default localOnlyCategories ["health_medical"] when omitted in partial patch!
+    expect(policy.capabilities.sendCompute).toEqual({
+      enabled: true,
+      localOnlyCategories: ["health_medical"],
+    });
+    expect(policy.capabilities.shareApps["photos:lib_family"]?.shareGeneration).toBe(1);
+    expect(policy.outboundPeers["peer-lab"]?.peerGeneration).toBe(1);
+    expect(policy.transport.port).toBe(24810);
+    expect(policy.transport.bindAddress).toBe("100.88.1.2");
+
+    // Delete shareApps["photos:lib_family"] and outboundPeers["peer-lab"] via null, tighten peer-home permissions (auto-bumping peerGeneration 1 -> 2), and clear bindAddress via null while preserving port 24810!
+    policy = applySecurityPolicyPatch(policy, {
+      expectedPolicyVersion: 2,
+      capabilities: {
+        acceptCompute: { enabled: false },
+        shareApps: {
+          "photos:lib_family": null,
+        },
+      },
+      transport: {
+        bindAddress: null,
+      },
+      outboundPeers: {
+        "peer-lab": null,
+        "peer-home": {
+          peerId: "peer-home",
+          label: "Home Workstation",
+          enabled: true,
+          allowedApps: ["photos"],
+          allowedDataCategories: ["media_vision"],
+          deniedDataCategories: ["personal_notes"],
+          peerGeneration: 1,
+        },
+      },
+    });
+
+    expect(policy.policyVersion).toBe(3);
+    expect(policy.capabilities.shareApps["photos:lib_family"]).toBeUndefined();
+    expect(policy.capabilities.shareApps.study?.enabled).toBe(true);
+    expect(policy.capabilities.acceptCompute).toEqual({
+      enabled: false,
+      allowedApps: ["photos", "study"],
+      allowedDataCategories: ["media_vision"],
+    });
+    expect(policy.transport.bindAddress).toBeNull();
+    expect(policy.transport.port).toBe(24810);
+    expect(policy.transport.tailscaleEnabled).toBe(true);
+    expect(policy.outboundPeers["peer-lab"]).toBeUndefined();
+    expect(policy.outboundPeers["peer-home"]?.peerGeneration).toBe(2);
+
+    // Non-permission label update on outboundPeers preserves peerGeneration 2 (and rejects regression < 2).
+    policy = applySecurityPolicyPatch(policy, {
+      outboundPeers: {
+        "peer-home": {
+          peerId: "peer-home",
+          label: "Home Workstation Renamed",
+          enabled: true,
+          allowedApps: ["photos"],
+          allowedDataCategories: ["media_vision"],
+          deniedDataCategories: ["personal_notes"],
+          peerGeneration: 1,
+        },
+      },
+    });
+    expect(policy.policyVersion).toBe(4);
+    expect(policy.outboundPeers["peer-home"]?.peerGeneration).toBe(2);
+    expect(policy.outboundPeers["peer-home"]?.label).toBe("Home Workstation Renamed");
+
+    // Reject requireHttps: false with 400 https_required.
+    expect(() =>
+      applySecurityPolicyPatch(policy, {
+        transport: { requireHttps: false as unknown as true },
+      }),
+    ).toThrowError(SecurityPolicyError);
+    try {
+      applySecurityPolicyPatch(policy, {
+        transport: { requireHttps: false as unknown as true },
+      });
+    } catch (err) {
+      expect(err).toBeInstanceOf(SecurityPolicyError);
+      expect((err as SecurityPolicyError).code).toBe("https_required");
+      expect((err as SecurityPolicyError).status).toBe(400);
+    }
+
+    // Reject unknown keys at root, capabilities, shareApps entry, transport, and outboundPeers entry.
+    for (const badPatch of [
+      { unknownRoot: true },
+      { expectedPolicyVersion: 0 },
+      { capabilities: { runLocal: { enabled: false } } },
+      { capabilities: { unknownCap: true } },
+      { capabilities: { sendCompute: { extra: 1 } } },
+      { capabilities: { acceptCompute: { extra: 1 } } },
+      { capabilities: { allowRemoteAdmin: { enabled: true, extra: 1 } } },
+      { capabilities: { shareApps: { study: { enabled: true, app: "study", allowEdits: false, extra: 1 } } } },
+      { transport: { httpGatewayPort: 8080 } },
+      {
+        outboundPeers: {
+          "peer-home": {
+            peerId: "peer-home",
+            label: "x",
+            enabled: true,
+            allowedApps: "*",
+            allowedDataCategories: "*",
+            extra: 1,
+          },
+        },
+      },
+      JSON.parse('{"__proto__":{"polluted":true}}'),
+      JSON.parse('{"capabilities":{"shareApps":{"__proto__":null}}}'),
+      JSON.parse('{"outboundPeers":{"constructor":null}}'),
+      { prototype: {} },
+    ]) {
+      let errCaught: unknown;
+      try {
+        applySecurityPolicyPatch(policy, badPatch);
+      } catch (err) {
+        errCaught = err;
+      }
+      expect(errCaught).toBeInstanceOf(SecurityPolicyError);
+      expect((errCaught as SecurityPolicyError).status).toBe(400);
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

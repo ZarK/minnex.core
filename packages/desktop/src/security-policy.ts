@@ -139,6 +139,87 @@ export interface SecurityPolicyDocument {
   outboundPeers: Record<string, OutboundPeerPolicy>;
 }
 
+export type SecurityPolicy = SecurityPolicyDocument;
+
+export type SecurityPolicyErrorCode =
+  | "invalid_policy"
+  | "https_required"
+  | "policy_version_conflict";
+
+export class SecurityPolicyError extends Error {
+  override name = "SecurityPolicyError";
+  readonly code: SecurityPolicyErrorCode;
+  readonly status: 400 | 409;
+  readonly field?: string;
+
+  constructor(
+    message: string,
+    options: {
+      code?: SecurityPolicyErrorCode;
+      status?: 400 | 409;
+      field?: string;
+    } = {},
+  ) {
+    super(message);
+    this.code = options.code ?? "invalid_policy";
+    this.status = options.status ?? (this.code === "policy_version_conflict" ? 409 : 400);
+    if (options.field !== undefined) {
+      this.field = options.field;
+    }
+  }
+}
+
+export interface ShareAppPatchEntry {
+  enabled: boolean;
+  app: string;
+  libraryId?: string | null;
+  allowEdits: boolean;
+  shareGeneration?: number;
+}
+
+export interface OutboundPeerPatchEntry {
+  peerId: string;
+  label: string;
+  enabled: boolean;
+  allowedApps: AppAllowlist;
+  allowedDataCategories: CategoryAllowlist;
+  deniedDataCategories?: DataCategory[];
+  peerGeneration?: number;
+}
+
+export interface TransportPolicyPatch {
+  requireHttps?: true;
+  tailscaleEnabled?: boolean;
+  tailscaleOnly?: boolean;
+  bindAddress?: string | null;
+  port?: number | null;
+  tlsCertPath?: string | null;
+  tlsKeyPath?: string | null;
+}
+
+export interface SecurityPolicyCapabilitiesPatch {
+  sendCompute?: {
+    enabled?: boolean;
+    localOnlyCategories?: DataCategory[];
+  };
+  acceptCompute?: {
+    enabled?: boolean;
+    allowedApps?: AppAllowlist;
+    allowedDataCategories?: CategoryAllowlist;
+  };
+  shareApps?: Record<string, ShareAppPatchEntry | null>;
+  allowRemoteAdmin?: {
+    enabled: boolean;
+  };
+}
+
+export interface SecurityPolicyPatch {
+  expectedPolicyVersion?: number;
+  capabilities?: SecurityPolicyCapabilitiesPatch;
+  transport?: TransportPolicyPatch;
+  outboundPeers?: Record<string, OutboundPeerPatchEntry | null>;
+}
+
 export type AppGrantTarget =
   | { kind: "app"; app: string; libraryId?: string | null }
   | { kind: "suite"; includeFutureApps: boolean; grantedAppsSnapshot?: string[] };
@@ -584,6 +665,378 @@ export function parseSecurityPolicy(value: unknown): SecurityPolicyDocument {
     },
     outboundPeers,
   };
+}
+
+const PATCH_ROOT_KEYS = new Set(["expectedPolicyVersion", "capabilities", "transport", "outboundPeers"]);
+const PATCH_CAPABILITIES_KEYS = new Set(["sendCompute", "acceptCompute", "shareApps", "allowRemoteAdmin"]);
+
+function asStrictPatchObject(value: unknown, context: string, field?: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new SecurityPolicyError(`${context} must be a JSON object.`, { field: field ?? context });
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new SecurityPolicyError(`${context} must be a plain JSON object.`, { field: field ?? context });
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(record)) {
+    if (RESERVED_RECORD_KEYS.has(key)) {
+      throw new SecurityPolicyError(`${context}: forbidden property "${key}".`, {
+        field: field ? `${field}.${key}` : key,
+      });
+    }
+  }
+  return record;
+}
+
+function assertPatchAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string,
+  fieldPrefix?: string,
+): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (RESERVED_RECORD_KEYS.has(key) || !allowed.has(key)) {
+      throw new SecurityPolicyError(`${context}: unexpected property "${key}".`, {
+        field: fieldPrefix ? `${fieldPrefix}.${key}` : key,
+      });
+    }
+  }
+}
+
+function assertPatchPositiveInt(value: unknown, context: string, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new SecurityPolicyError(`${context} must be a positive integer.`, { field });
+  }
+  return value;
+}
+
+function cloneAllowlist<T extends string>(list: "*" | readonly T[]): "*" | T[] {
+  return list === "*" ? "*" : [...list];
+}
+
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const item of setB) {
+    if (!setA.has(item)) return false;
+  }
+  return true;
+}
+
+function sameAllowlist(a: "*" | readonly string[], b: "*" | readonly string[]): boolean {
+  if (a === "*" || b === "*") return a === b;
+  return sameStringSet(a, b);
+}
+
+/**
+ * Atomically applies a scoped `SecurityPolicyPatch` onto `current` without mutating `current`
+ * or clobbering unmentioned `capabilities.shareApps` / `outboundPeers` / `transport` keys.
+ *
+ * - Rejects unknown keys and `__proto__`/`constructor`/`prototype` fail-closed with `SecurityPolicyError` (400).
+ * - Enforces `expectedPolicyVersion` optimistic concurrency (`409 policy_version_conflict`).
+ * - Auto-increments `shareGeneration` and `peerGeneration` when permissions change without an explicit higher generation.
+ * - Validates and returns the merged `minnex.security-policy/1` document at `policyVersion: current.policyVersion + 1`.
+ */
+export function applySecurityPolicyPatch(current: SecurityPolicy, rawPatch: unknown): SecurityPolicy {
+  let base: SecurityPolicyDocument;
+  try {
+    base = parseSecurityPolicy(current);
+  } catch (error) {
+    throw new SecurityPolicyError(
+      error instanceof Error ? error.message : String(error),
+      { code: "invalid_policy", status: 400 },
+    );
+  }
+  if (!Number.isSafeInteger(base.policyVersion + 1)) {
+    throw new SecurityPolicyError("security-policy.policyVersion exceeds safe integer bounds.", {
+      code: "invalid_policy",
+      status: 400,
+      field: "policyVersion",
+    });
+  }
+
+  const patch = asStrictPatchObject(rawPatch, "security-policy patch");
+  assertPatchAllowedKeys(patch, PATCH_ROOT_KEYS, "security-policy patch");
+
+  if (patch.expectedPolicyVersion !== undefined) {
+    const expected = assertPatchPositiveInt(
+      patch.expectedPolicyVersion,
+      "security-policy patch expectedPolicyVersion",
+      "expectedPolicyVersion",
+    );
+    if (expected !== base.policyVersion) {
+      throw new SecurityPolicyError(
+        `Stale security policy version ${expected}; current policyVersion is ${base.policyVersion}.`,
+        {
+          code: "policy_version_conflict",
+          status: 409,
+          field: "expectedPolicyVersion",
+        },
+      );
+    }
+  }
+
+  // Clone base capabilities deeply enough so `current` is never mutated.
+  let nextSendCompute: unknown = {
+    enabled: base.capabilities.sendCompute.enabled,
+    localOnlyCategories: [...base.capabilities.sendCompute.localOnlyCategories],
+  };
+  let nextAcceptCompute: unknown = {
+    enabled: base.capabilities.acceptCompute.enabled,
+    allowedApps: cloneAllowlist(base.capabilities.acceptCompute.allowedApps),
+    allowedDataCategories: cloneAllowlist(base.capabilities.acceptCompute.allowedDataCategories),
+  };
+  const nextShareApps: Record<string, unknown> = {};
+  for (const [k, entry] of Object.entries(base.capabilities.shareApps)) {
+    Object.defineProperty(nextShareApps, k, {
+      value: { ...entry },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  let nextAllowRemoteAdmin: unknown = { enabled: base.capabilities.allowRemoteAdmin.enabled };
+
+  if (patch.capabilities !== undefined) {
+    const capPatch = asStrictPatchObject(patch.capabilities, "capabilities", "capabilities");
+    assertPatchAllowedKeys(capPatch, PATCH_CAPABILITIES_KEYS, "capabilities", "capabilities");
+
+    if (capPatch.sendCompute !== undefined) {
+      const scPatch = asStrictPatchObject(capPatch.sendCompute, "capabilities.sendCompute", "capabilities.sendCompute");
+      assertPatchAllowedKeys(scPatch, SEND_COMPUTE_KEYS, "capabilities.sendCompute", "capabilities.sendCompute");
+      nextSendCompute = {
+        enabled: scPatch.enabled !== undefined ? scPatch.enabled : base.capabilities.sendCompute.enabled,
+        localOnlyCategories:
+          scPatch.localOnlyCategories !== undefined
+            ? scPatch.localOnlyCategories
+            : [...base.capabilities.sendCompute.localOnlyCategories],
+      };
+    }
+
+    if (capPatch.acceptCompute !== undefined) {
+      const acPatch = asStrictPatchObject(
+        capPatch.acceptCompute,
+        "capabilities.acceptCompute",
+        "capabilities.acceptCompute",
+      );
+      assertPatchAllowedKeys(acPatch, ACCEPT_COMPUTE_KEYS, "capabilities.acceptCompute", "capabilities.acceptCompute");
+      nextAcceptCompute = {
+        enabled: acPatch.enabled !== undefined ? acPatch.enabled : base.capabilities.acceptCompute.enabled,
+        allowedApps:
+          acPatch.allowedApps !== undefined
+            ? acPatch.allowedApps
+            : cloneAllowlist(base.capabilities.acceptCompute.allowedApps),
+        allowedDataCategories:
+          acPatch.allowedDataCategories !== undefined
+            ? acPatch.allowedDataCategories
+            : cloneAllowlist(base.capabilities.acceptCompute.allowedDataCategories),
+      };
+    }
+
+    if (capPatch.shareApps !== undefined) {
+      const sharesPatch = asStrictPatchObject(capPatch.shareApps, "capabilities.shareApps", "capabilities.shareApps");
+      for (const shareKey of Object.getOwnPropertyNames(sharesPatch)) {
+        if (RESERVED_RECORD_KEYS.has(shareKey) || !SHARE_KEY_RE.test(shareKey)) {
+          throw new SecurityPolicyError(`capabilities.shareApps key "${shareKey}" is invalid.`, {
+            field: `capabilities.shareApps.${shareKey}`,
+          });
+        }
+        const rawEntry = sharesPatch[shareKey];
+        if (rawEntry === null) {
+          delete nextShareApps[shareKey];
+          continue;
+        }
+        const entryObj = asStrictPatchObject(
+          rawEntry,
+          `capabilities.shareApps["${shareKey}"]`,
+          `capabilities.shareApps.${shareKey}`,
+        );
+        assertPatchAllowedKeys(
+          entryObj,
+          SHARE_APP_ENTRY_KEYS,
+          `capabilities.shareApps["${shareKey}"]`,
+          `capabilities.shareApps.${shareKey}`,
+        );
+        const requestedGen =
+          entryObj.shareGeneration !== undefined
+            ? assertPatchPositiveInt(
+                entryObj.shareGeneration,
+                `capabilities.shareApps["${shareKey}"].shareGeneration`,
+                `capabilities.shareApps.${shareKey}.shareGeneration`,
+              )
+            : undefined;
+        const prevEntry = Object.hasOwn(base.capabilities.shareApps, shareKey)
+          ? base.capabilities.shareApps[shareKey]
+          : undefined;
+        let resolvedGen: number;
+        if (
+          prevEntry !== undefined &&
+          (prevEntry.enabled !== entryObj.enabled || prevEntry.allowEdits !== entryObj.allowEdits) &&
+          (requestedGen === undefined || requestedGen <= prevEntry.shareGeneration)
+        ) {
+          resolvedGen = prevEntry.shareGeneration + 1;
+        } else if (prevEntry !== undefined) {
+          resolvedGen = Math.max(requestedGen ?? prevEntry.shareGeneration, prevEntry.shareGeneration);
+        } else {
+          resolvedGen = requestedGen ?? 1;
+        }
+
+        Object.defineProperty(nextShareApps, shareKey, {
+          value: {
+            enabled: entryObj.enabled,
+            app: entryObj.app,
+            ...(entryObj.libraryId !== undefined ? { libraryId: entryObj.libraryId } : {}),
+            allowEdits: entryObj.allowEdits,
+            shareGeneration: resolvedGen,
+          },
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+
+    if (capPatch.allowRemoteAdmin !== undefined) {
+      const araPatch = asStrictPatchObject(
+        capPatch.allowRemoteAdmin,
+        "capabilities.allowRemoteAdmin",
+        "capabilities.allowRemoteAdmin",
+      );
+      assertPatchAllowedKeys(
+        araPatch,
+        ALLOW_REMOTE_ADMIN_KEYS,
+        "capabilities.allowRemoteAdmin",
+        "capabilities.allowRemoteAdmin",
+      );
+      nextAllowRemoteAdmin = { enabled: araPatch.enabled };
+    }
+  }
+
+  // Merge transport cleanly: preserve omitted fields, allow `null` to clear nullable fields, reject `requireHttps: false`.
+  const nextTransport: Record<string, unknown> = { ...base.transport };
+  if (patch.transport !== undefined) {
+    const trPatch = asStrictPatchObject(patch.transport, "transport", "transport");
+    assertPatchAllowedKeys(trPatch, TRANSPORT_KEYS, "transport", "transport");
+    if (trPatch.requireHttps !== undefined && trPatch.requireHttps !== true) {
+      throw new SecurityPolicyError("security-policy.transport.requireHttps must be true.", {
+        code: "https_required",
+        status: 400,
+        field: "transport.requireHttps",
+      });
+    }
+    if (trPatch.tailscaleEnabled !== undefined) nextTransport.tailscaleEnabled = trPatch.tailscaleEnabled;
+    if (trPatch.tailscaleOnly !== undefined) nextTransport.tailscaleOnly = trPatch.tailscaleOnly;
+    if (trPatch.bindAddress !== undefined) nextTransport.bindAddress = trPatch.bindAddress;
+    if (trPatch.port !== undefined) nextTransport.port = trPatch.port;
+    if (trPatch.tlsCertPath !== undefined) nextTransport.tlsCertPath = trPatch.tlsCertPath;
+    if (trPatch.tlsKeyPath !== undefined) nextTransport.tlsKeyPath = trPatch.tlsKeyPath;
+  }
+
+  // Merge outboundPeers cleanly: `null` deletes a peer; existing peers auto-bump `peerGeneration` when permissions change.
+  const nextOutboundPeers: Record<string, unknown> = {};
+  for (const [peerId, peer] of Object.entries(base.outboundPeers)) {
+    Object.defineProperty(nextOutboundPeers, peerId, {
+      value: {
+        ...peer,
+        allowedApps: cloneAllowlist(peer.allowedApps),
+        allowedDataCategories: cloneAllowlist(peer.allowedDataCategories),
+        ...(peer.deniedDataCategories !== undefined ? { deniedDataCategories: [...peer.deniedDataCategories] } : {}),
+      },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  if (patch.outboundPeers !== undefined) {
+    const peersPatch = asStrictPatchObject(patch.outboundPeers, "outboundPeers", "outboundPeers");
+    for (const peerId of Object.getOwnPropertyNames(peersPatch)) {
+      if (RESERVED_RECORD_KEYS.has(peerId) || !PEER_ID_RE.test(peerId)) {
+        throw new SecurityPolicyError(`outboundPeers key "${peerId}" is invalid.`, {
+          field: `outboundPeers.${peerId}`,
+        });
+      }
+      const rawPeer = peersPatch[peerId];
+      if (rawPeer === null) {
+        delete nextOutboundPeers[peerId];
+        continue;
+      }
+      const peerObj = asStrictPatchObject(rawPeer, `outboundPeers["${peerId}"]`, `outboundPeers.${peerId}`);
+      assertPatchAllowedKeys(peerObj, OUTBOUND_PEER_KEYS, `outboundPeers["${peerId}"]`, `outboundPeers.${peerId}`);
+      const requestedGen =
+        peerObj.peerGeneration !== undefined
+          ? assertPatchPositiveInt(
+              peerObj.peerGeneration,
+              `outboundPeers["${peerId}"].peerGeneration`,
+              `outboundPeers.${peerId}.peerGeneration`,
+            )
+          : undefined;
+      const prevPeer = Object.hasOwn(base.outboundPeers, peerId) ? base.outboundPeers[peerId] : undefined;
+
+      let resolvedPeerGen: number;
+      if (prevPeer !== undefined) {
+        const nextAllowedApps = peerObj.allowedApps;
+        const nextAllowedCats = peerObj.allowedDataCategories;
+        const nextDeniedCats = Array.isArray(peerObj.deniedDataCategories)
+          ? (peerObj.deniedDataCategories as string[])
+          : [];
+        const permissionsChanged =
+          prevPeer.enabled !== peerObj.enabled ||
+          !(
+            (nextAllowedApps === "*" || (Array.isArray(nextAllowedApps) && nextAllowedApps.every((x) => typeof x === "string"))) &&
+            sameAllowlist(prevPeer.allowedApps, nextAllowedApps as "*" | string[])
+          ) ||
+          !(
+            (nextAllowedCats === "*" || (Array.isArray(nextAllowedCats) && nextAllowedCats.every((x) => typeof x === "string"))) &&
+            sameAllowlist(prevPeer.allowedDataCategories, nextAllowedCats as "*" | string[])
+          ) ||
+          !sameStringSet(prevPeer.deniedDataCategories ?? [], nextDeniedCats);
+
+        if (permissionsChanged && (requestedGen === undefined || requestedGen <= prevPeer.peerGeneration)) {
+          resolvedPeerGen = prevPeer.peerGeneration + 1;
+        } else {
+          resolvedPeerGen = Math.max(requestedGen ?? prevPeer.peerGeneration, prevPeer.peerGeneration);
+        }
+      } else {
+        resolvedPeerGen = requestedGen ?? 1;
+      }
+
+      Object.defineProperty(nextOutboundPeers, peerId, {
+        value: {
+          ...peerObj,
+          peerGeneration: resolvedPeerGen,
+        },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+
+  try {
+    return parseSecurityPolicy({
+      format: SECURITY_POLICY_FORMAT,
+      policyVersion: base.policyVersion + 1,
+      capabilities: {
+        runLocal: { enabled: true },
+        sendCompute: nextSendCompute,
+        acceptCompute: nextAcceptCompute,
+        shareApps: nextShareApps,
+        allowRemoteAdmin: nextAllowRemoteAdmin,
+      },
+      transport: nextTransport,
+      outboundPeers: nextOutboundPeers,
+    });
+  } catch (error) {
+    if (error instanceof SecurityPolicyError) throw error;
+    throw new SecurityPolicyError(
+      error instanceof Error ? error.message : String(error),
+      { code: "invalid_policy", status: 400 },
+    );
+  }
 }
 
 const DEVICE_GRANTS_ROOT_KEYS = new Set(["format", "devices"]);
