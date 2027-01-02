@@ -245,15 +245,34 @@ export function damagedRemotePageHtml(info: DamagedRemoteInfo): string {
 <p>Your saved remote connection file could not be read. Nothing was deleted.</p>
 <p class="muted">You can try reading it again, pair with your remote computer again, or archive this file and open the local library on this computer.</p>
 <dl class="details">${detailsHtml}</dl>
+<p id="status" class="status" role="alert" aria-live="polite" data-fallback="That action did not finish."></p>
 <div class="actions">
   <button class="primary" id="retry" autofocus>Try again</button>
   <button id="change-connection">Pair with remote computer again</button>
   <button id="use-local">Open local library on this computer</button>
 </div>`;
-  const script = `
-document.getElementById('retry').addEventListener('click', () => window.minnexShell.retryRemote());
-document.getElementById('change-connection').addEventListener('click', () => window.minnexShell.changeConnection());
-document.getElementById('use-local').addEventListener('click', () => window.minnexShell.archiveDamagedRemoteAndUseLocal());`;
+  const script = [
+    "const ids = ['retry', 'change-connection', 'use-local'];",
+    "const status = document.getElementById('status');",
+    "const lock = (v) => { for (const id of ids) { const b = document.getElementById(id); if (b) b.disabled = v; } };",
+    "const run = async (fn) => {",
+    "  if (status) status.textContent = '';",
+    "  lock(true);",
+    "  try {",
+    "    const ok = await fn();",
+    "    if (ok === false) {",
+    "      if (status) status.textContent = status.dataset.fallback || '';",
+    "      lock(false);",
+    "    }",
+    "  } catch (e) {",
+    "    if (status) status.textContent = (e && e.message) ? String(e.message) : (status.dataset.fallback || '');",
+    "    lock(false);",
+    "  }",
+    "};",
+    "document.getElementById('retry').addEventListener('click', () => void run(() => window.minnexShell.retryRemote()));",
+    "document.getElementById('change-connection').addEventListener('click', () => void run(() => window.minnexShell.changeConnection()));",
+    "document.getElementById('use-local').addEventListener('click', () => void run(() => window.minnexShell.archiveDamagedRemoteAndUseLocal()));",
+  ].join("\n");
   return page(`${heading}: ${info.productName}`, body, script);
 }
 

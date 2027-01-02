@@ -4,7 +4,8 @@ import https from "node:https";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import vm from "node:vm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   GATEWAY_SUITE_COOKIE_NAME,
   InsecureStorageBackendError,
@@ -389,7 +390,7 @@ describe("Finding 6: identity-first TLS, authenticated Bearer probe, POST /pair/
       ),
     ).toThrow(/Path=\/photos\//);
 
-    // Rejects another app's gateway cookie.
+    // Rejects another app's gateway cookie (both lowercase and mixed/uppercase MINNEX_ prefixes).
     expect(() =>
       parseGatewaySetCookieHeaders(
         [
@@ -400,6 +401,125 @@ describe("Finding 6: identity-first TLS, authenticated Bearer probe, POST /pair/
         "photos",
       ),
     ).toThrow(/unexpected Minnex gateway cookie/);
+    expect(() =>
+      parseGatewaySetCookieHeaders(
+        [
+          `minnex_photos_gw=${deviceToken}; Path=/photos/; Secure; HttpOnly; SameSite=Lax`,
+          `MINNEX_STUDY_GW=${deviceToken}; Path=/study/; Secure; HttpOnly; SameSite=Lax`,
+        ],
+        gatewayUrl,
+        "photos",
+      ),
+    ).toThrow(/unexpected Minnex gateway cookie/);
+  });
+
+  it("preserves flat string error codes ({ error: 'library_sharing_disabled' }) on both /health and POST /pair/session", async () => {
+    const cert = generateTestTlsIdentity("flat-error.example");
+    let mode: "health_flat" | "session_flat" = "health_flat";
+
+    const server = https.createServer(
+      { key: cert.keyPem, cert: cert.certPem, minVersion: "TLSv1.3" },
+      (req, res) => {
+        if (req.url === "/photos/health") {
+          if (mode === "health_flat") {
+            res.writeHead(403, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "library_sharing_disabled" }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", app: "photos", version: "2.0.0" }));
+          return;
+        }
+        if (req.method === "POST" && req.url === "/pair/session") {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "library_sharing_disabled", message: "Library sharing is off." }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      },
+    );
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${port}/photos/`;
+
+    try {
+      const probeRes = await probeRemoteGateway({ url, certPinSha256: cert.pinSha256 }, "photos", {
+        bearerToken: deviceToken,
+      });
+      expect(probeRes.ok).toBe(false);
+      if (!probeRes.ok) {
+        expect(probeRes.reasonCode).toBe("permission_denied");
+        expect(probeRes.httpStatus).toBe(403);
+        expect(probeRes.hostErrorCode).toBe("library_sharing_disabled");
+      }
+
+      mode = "session_flat";
+      const exchangeRes = await exchangeRemoteGatewaySession({ url, certPinSha256: cert.pinSha256 }, "photos", deviceToken);
+      expect(exchangeRes.ok).toBe(false);
+      if (!exchangeRes.ok) {
+        expect(exchangeRes.reasonCode).toBe("permission_denied");
+        expect(exchangeRes.httpStatus).toBe(403);
+        expect(exchangeRes.hostErrorCode).toBe("library_sharing_disabled");
+        expect(exchangeRes.reason).toBe("Library sharing is off.");
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("supports TLS 1.2 macOS-hosted gateways with identity-first pinning while rejecting untrusted certs and mismatched pins with zero bytes sent", async () => {
+    const cert = generateTestTlsIdentity("macos-host.example");
+    const wrongCert = generateTestTlsIdentity("other-host.example");
+    let requests = 0;
+
+    const tls12Server = https.createServer(
+      { key: cert.keyPem, cert: cert.certPem, minVersion: "TLSv1.2", maxVersion: "TLSv1.2" },
+      (req, res) => {
+        requests += 1;
+        if (req.url === "/photos/health" && req.headers.authorization === `Bearer ${deviceToken}`) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", app: "photos", version: "1.9.0" }));
+          return;
+        }
+        res.writeHead(401);
+        res.end();
+      },
+    );
+    await new Promise<void>((resolve) => tls12Server.listen(0, "127.0.0.1", resolve));
+    const port = (tls12Server.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${port}/photos/`;
+
+    try {
+      // Mismatched pin over TLS 1.2: 0 HTTP requests sent, terminal cert_mismatch!
+      const badPin = await probeRemoteGateway({ url, certPinSha256: wrongCert.pinSha256 }, "photos", {
+        bearerToken: deviceToken,
+      });
+      expect(badPin.ok).toBe(false);
+      if (!badPin.ok) expect(badPin.reasonCode).toBe("cert_mismatch");
+      expect(requests).toBe(0);
+
+      // Unpinned self-signed over TLS 1.2: 0 HTTP requests sent, terminal cert_untrusted!
+      const unpinned = await probeRemoteGateway({ url, certPinSha256: null }, "photos", {
+        bearerToken: deviceToken,
+      });
+      expect(unpinned.ok).toBe(false);
+      if (!unpinned.ok) expect(unpinned.reasonCode).toBe("cert_untrusted");
+      expect(requests).toBe(0);
+
+      // Matching pin over TLS 1.2 succeeds cleanly!
+      const ok = await probeRemoteGateway({ url, certPinSha256: cert.pinSha256 }, "photos", {
+        bearerToken: deviceToken,
+      });
+      expect(ok.ok).toBe(true);
+      if (ok.ok) {
+        expect(ok.negotiatedProtocol).toBe("TLSv1.2");
+        expect(ok.version).toBe("1.9.0");
+      }
+      expect(requests).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => tls12Server.close(() => resolve()));
+    }
   });
 
   it("treats 401 auth_revoked and 403 permission_denied as terminal (0 retries) while retrying transient 502/503/504", async () => {
@@ -870,6 +990,77 @@ describe("Finding 7: monotonic selectionId, serialized writeQueue, and overlappi
     expect(callbacksAfterClose).toBe(0);
     controller.dispose();
   });
+
+  it("prevents TOCTOU stale disk writes when dispose() or superseding selection runs mid-read inside enqueueWrite", async () => {
+    const file = remoteConnectionFilePath(dir);
+    const configA = await makeRemoteConfig("https://host-a.example:8443/photos/", "Host A", tokenA);
+    await writeRemoteConnection(file, { format: REMOTE_CONNECTION_FORMAT, mode: "remote", remote: configA }, "photos");
+
+    const readEntered = deferred<void>();
+    const releaseRead = deferred<void>();
+    const realReadFile = fs.readFile.bind(fs);
+    let intercepted = false;
+    const readSpy = vi.spyOn(fs, "readFile").mockImplementation((async (
+      target: Parameters<typeof fs.readFile>[0],
+      options?: Parameters<typeof fs.readFile>[1],
+    ) => {
+      if (!intercepted && String(target) === file) {
+        intercepted = true;
+        readEntered.resolve();
+        await releaseRead.promise;
+      }
+      return realReadFile(target, options as never);
+    }) as typeof fs.readFile);
+
+    let connectedCount = 0;
+    const controller = new RemoteConnectionController({
+      file,
+      app: "photos",
+      productName: "Minnex Photos",
+      safeStorage: workingAsyncSafeStorage,
+      now: () => "2027-06-01T00:00:00Z",
+      probe: async () => ({
+        ok: true,
+        app: "photos",
+        version: "9.9.9",
+        negotiatedProtocol: "TLSv1.3",
+        certFingerprintSha256: "a".repeat(64),
+      }),
+      exchangeSession: async (cfg) => ({
+        ok: true,
+        app: "photos",
+        cookiePath: "/photos/",
+        cookies: [remoteTokenCookieDetails("photos", cfg.url, tokenA)],
+        negotiatedProtocol: "TLSv1.3",
+        certFingerprintSha256: "a".repeat(64),
+      }),
+      onConnected: () => {
+        connectedCount += 1;
+      },
+      onUnreachable: () => undefined,
+      onUseLocal: () => undefined,
+    });
+
+    try {
+      const pendingA = controller.connect(configA);
+      // Pause right inside enqueueWrite's fs.readFile before writeRemoteConnection runs!
+      await readEntered.promise;
+      controller.dispose();
+      releaseRead.resolve();
+      const resA = await pendingA;
+      expect(resA.ok).toBe(false);
+      if (!resA.ok) expect(resA.reasonCode).toBe("aborted");
+      expect(connectedCount).toBe(0);
+
+      // Disk record MUST NOT have been overwritten with version 9.9.9 or 2027-06-01!
+      const persisted = await readRemoteConnection(file, "photos");
+      expect(persisted.remote?.appVersion).toBe("1.0.0");
+      expect(persisted.remote?.lastConnectedAt).toBe("2027-01-01T00:00:00Z");
+    } finally {
+      readSpy.mockRestore();
+      controller.dispose();
+    }
+  });
 });
 
 describe("Finding 7 & Credential Hygiene: v2 schema, dual v1 migration, damaged-file preservation, 0600 writes, Linux basic_text refusal", () => {
@@ -981,6 +1172,46 @@ describe("Finding 7 & Credential Hygiene: v2 schema, dual v1 migration, damaged-
       expect(DAMAGED_REMOTE_URL).toBe("minnex-shell://app/damaged-remote");
       expect(html).toContain("Nothing was deleted.");
       expect(html).toContain("archiveDamagedRemoteAndUseLocal");
+
+      // Verify damaged-remote page script locks all buttons on click to prevent double-archival.
+      const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+      expect(scriptMatch).not.toBeNull();
+      const buttons: Record<string, { disabled: boolean; click?: () => void; addEventListener: (ev: string, fn: () => void) => void }> = {};
+      for (const id of ["retry", "change-connection", "use-local"]) {
+        buttons[id] = {
+          disabled: false,
+          addEventListener(_ev, fn) {
+            this.click = fn;
+          },
+        };
+      }
+      const statusEl = { textContent: "", dataset: { fallback: "That action did not finish." } };
+      const pendingArchive = deferred<boolean>();
+      let archiveCalls = 0;
+      vm.runInNewContext(scriptMatch![1]!, {
+        window: {
+          minnexShell: {
+            retryRemote: async () => true,
+            changeConnection: async () => true,
+            archiveDamagedRemoteAndUseLocal: () => {
+              archiveCalls += 1;
+              return pendingArchive.promise;
+            },
+          },
+        },
+        document: {
+          getElementById: (id: string) => (id === "status" ? statusEl : (buttons[id] ?? null)),
+        },
+      });
+      buttons["use-local"]!.click!();
+      expect(archiveCalls).toBe(1);
+      expect(buttons["use-local"]!.disabled).toBe(true);
+      expect(buttons["retry"]!.disabled).toBe(true);
+      expect(buttons["change-connection"]!.disabled).toBe(true);
+      pendingArchive.resolve(false);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(buttons["use-local"]!.disabled).toBe(false);
+      expect(statusEl.textContent).toBe("That action did not finish.");
     }
     // File was NOT modified or deleted!
     expect(await fs.readFile(damagedFile, "utf8")).toBe(corruptPayload);
@@ -1024,6 +1255,39 @@ describe("Finding 7 & Credential Hygiene: v2 schema, dual v1 migration, damaged-
       expect(archivedStat.mode & 0o777).toBe(0o600);
       expect(freshStat.mode & 0o777).toBe(0o600);
       expect(parentStat.mode & 0o777).toBe(0o700);
+
+      // Unreadable EACCES damaged file (mode 0000): preserved via rename fallback and replaced with clean 0600 local v2.
+      if (process.getuid?.() !== 0) {
+        const eaccesDir = path.join(dir, "eacces-state");
+        await fs.mkdir(eaccesDir, { recursive: true, mode: 0o700 });
+        const eaccesFile = remoteConnectionFilePath(eaccesDir);
+        const secretDamaged = '{"corrupt": true';
+        await fs.writeFile(eaccesFile, secretDamaged, { mode: 0o600 });
+        await fs.chmod(eaccesFile, 0o000);
+        try {
+          const unreadableState = await readRemoteConnectionState(eaccesFile, "photos");
+          expect(unreadableState.status).toBe("damaged");
+          if (unreadableState.status === "damaged") {
+            expect(unreadableState.code).toBe("read_error");
+          }
+          const eaccesRecovery = await archiveDamagedRemoteConnectionAndUseLocal(
+            eaccesFile,
+            "photos",
+            () => new Date("2027-01-02T04:05:06Z"),
+          );
+          expect(eaccesRecovery.archivedPath).toBe(`${eaccesFile}.corrupt-20270102T040506Z`);
+          expect((await fs.stat(eaccesRecovery.archivedPath)).mode & 0o777).toBe(0o600);
+          expect(await fs.readFile(eaccesRecovery.archivedPath, "utf8")).toBe(secretDamaged);
+          expect(await readRemoteConnection(eaccesFile, "photos")).toEqual({
+            format: REMOTE_CONNECTION_FORMAT,
+            mode: "local",
+            remote: null,
+          });
+          expect((await fs.stat(eaccesFile)).mode & 0o777).toBe(0o600);
+        } finally {
+          await fs.chmod(eaccesFile, 0o600).catch(() => undefined);
+        }
+      }
     }
   });
 

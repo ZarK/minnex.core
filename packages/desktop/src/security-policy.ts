@@ -76,6 +76,11 @@ const GRANT_ID_RE = /^grt_[0-9a-f]{16}$/;
 const TOKEN_SHA256_RE = /^[0-9a-f]{64}$/;
 const ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const SECRET_QUERY_PARAMS = new Set(["code", "token", "secret", "pairingcode", "pairing_code"]);
+const RESERVED_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const CONTROL_OR_BACKSLASH_RE = /[\x00-\x1f\x7f\\]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PERCENT_ESCAPE_RE = /%[0-9a-fA-F]{2}/;
+const MALFORMED_PERCENT_RE = /%(?![0-9a-fA-F]{2})/;
 
 // ---------- Schema Types ----------
 
@@ -414,7 +419,7 @@ export function parseSecurityPolicy(value: unknown): SecurityPolicyDocument {
   }
   const shareApps: Record<string, ShareAppEntry> = {};
   for (const [key, rawEntry] of Object.entries(cap.shareApps)) {
-    if (!SHARE_KEY_RE.test(key)) {
+    if (RESERVED_RECORD_KEYS.has(key) || !SHARE_KEY_RE.test(key)) {
       throw new Error(`capabilities.shareApps key "${key}" is invalid.`);
     }
     if (!isPlainObject(rawEntry)) {
@@ -445,13 +450,18 @@ export function parseSecurityPolicy(value: unknown): SecurityPolicyDocument {
       rawEntry.shareGeneration,
       `capabilities.shareApps["${key}"].shareGeneration`,
     );
-    shareApps[key] = {
-      enabled: rawEntry.enabled,
-      app: rawEntry.app,
-      libraryId,
-      allowEdits: rawEntry.allowEdits,
-      shareGeneration,
-    };
+    Object.defineProperty(shareApps, key, {
+      value: {
+        enabled: rawEntry.enabled,
+        app: rawEntry.app,
+        libraryId,
+        allowEdits: rawEntry.allowEdits,
+        shareGeneration,
+      },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   // allowRemoteAdmin
@@ -498,14 +508,19 @@ export function parseSecurityPolicy(value: unknown): SecurityPolicyDocument {
   }
   const outboundPeers: Record<string, OutboundPeerPolicy> = {};
   for (const [key, rawPeer] of Object.entries(value.outboundPeers)) {
-    if (!PEER_ID_RE.test(key)) {
+    if (RESERVED_RECORD_KEYS.has(key) || !PEER_ID_RE.test(key)) {
       throw new Error(`outboundPeers key "${key}" is invalid.`);
     }
     if (!isPlainObject(rawPeer)) {
       throw new Error(`outboundPeers["${key}"] must be an object.`);
     }
     assertAllowedKeys(rawPeer, OUTBOUND_PEER_KEYS, `outboundPeers["${key}"]`);
-    if (typeof rawPeer.peerId !== "string" || !PEER_ID_RE.test(rawPeer.peerId) || rawPeer.peerId !== key) {
+    if (
+      typeof rawPeer.peerId !== "string" ||
+      RESERVED_RECORD_KEYS.has(rawPeer.peerId) ||
+      !PEER_ID_RE.test(rawPeer.peerId) ||
+      rawPeer.peerId !== key
+    ) {
       throw new Error(`outboundPeers["${key}"].peerId must match key "${key}".`);
     }
     if (typeof rawPeer.label !== "string" || rawPeer.label.trim().length === 0 || rawPeer.label.length > 120) {
@@ -524,15 +539,20 @@ export function parseSecurityPolicy(value: unknown): SecurityPolicyDocument {
         ? undefined
         : parseUniqueCategoryList(rawPeer.deniedDataCategories, `outboundPeers["${key}"].deniedDataCategories`);
     const peerGeneration = assertPositiveInt(rawPeer.peerGeneration, `outboundPeers["${key}"].peerGeneration`);
-    outboundPeers[key] = {
-      peerId: rawPeer.peerId,
-      label: rawPeer.label,
-      enabled: rawPeer.enabled,
-      allowedApps,
-      allowedDataCategories,
-      ...(deniedDataCategories !== undefined ? { deniedDataCategories } : {}),
-      peerGeneration,
-    };
+    Object.defineProperty(outboundPeers, key, {
+      value: {
+        peerId: rawPeer.peerId,
+        label: rawPeer.label,
+        enabled: rawPeer.enabled,
+        allowedApps,
+        allowedDataCategories,
+        ...(deniedDataCategories !== undefined ? { deniedDataCategories } : {}),
+        peerGeneration,
+      },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   return {
@@ -842,12 +862,50 @@ export type InboundAuthorizationDecision =
       code: InboundDenyCode;
     };
 
-function normalizeSubPath(subPath: string): string {
-  const trimmed = String(subPath ?? "").trim();
-  const queryIdx = trimmed.indexOf("?");
-  const noQuery = queryIdx >= 0 ? trimmed.slice(0, queryIdx) : trimmed;
-  if (!noQuery) return "/";
-  return noQuery.startsWith("/") ? noQuery : `/${noQuery}`;
+function canonicalizeSubPath(rawSubPath: unknown): { ok: true; path: string } | { ok: false } {
+  if (typeof rawSubPath !== "string") return { ok: false };
+  // Reject raw NUL or ASCII control characters anywhere in the path input.
+  if (CONTROL_CHAR_RE.test(rawSubPath)) return { ok: false };
+  const trimmed = rawSubPath.trim();
+  const hashIdx = trimmed.indexOf("#");
+  const withoutHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const queryIdx = withoutHash.indexOf("?");
+  const rawPath = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
+
+  if (CONTROL_OR_BACKSLASH_RE.test(rawPath)) return { ok: false };
+  if (!rawPath) return { ok: true, path: "/" };
+
+  let decoded = rawPath;
+  const MAX_DECODE_PASSES = 3;
+  for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
+    if (MALFORMED_PERCENT_RE.test(decoded)) return { ok: false };
+    if (!PERCENT_ESCAPE_RE.test(decoded)) break;
+    let next: string;
+    try {
+      next = decodeURIComponent(decoded);
+    } catch {
+      return { ok: false };
+    }
+    if (CONTROL_OR_BACKSLASH_RE.test(next)) return { ok: false };
+    if (next === decoded) break;
+    decoded = next;
+  }
+  if (MALFORMED_PERCENT_RE.test(decoded) || PERCENT_ESCAPE_RE.test(decoded)) {
+    return { ok: false };
+  }
+  if (CONTROL_OR_BACKSLASH_RE.test(decoded)) return { ok: false };
+
+  const collapsed = decoded.replace(/\/{2,}/g, "/");
+  const segments: string[] = [];
+  for (const segment of collapsed.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  return { ok: true, path: segments.length === 0 ? "/" : `/${segments.join("/")}` };
 }
 
 function pathStartsWithSegment(pathValue: string, segment: string): boolean {
@@ -883,9 +941,12 @@ function isAllowedWhilePeerListenerPaused(app: string, method: string, subPath: 
 /**
  * Determines whether `(app, method, subPath)` is a host-administration route that remote viewers
  * must NEVER reach even when holding an `app:edit` grant.
+ * Fails closed (`true`) if `subPath` contains malformed percent-encoding, NUL/control characters, or backslashes.
  */
 export function isHostAdminPath(app: string, method: string, subPath: string): boolean {
-  const normalizedPath = normalizeSubPath(subPath);
+  const canonical = canonicalizeSubPath(subPath);
+  if (!canonical.ok) return true;
+  const normalizedPath = canonical.path;
   const lower = normalizedPath.toLowerCase();
   const upper = method.toUpperCase();
   const safe = upper === "GET" || upper === "HEAD" || upper === "OPTIONS";
@@ -1004,7 +1065,6 @@ export function authorizeInboundRequest(
 ): InboundAuthorizationDecision {
   const boundary: InboundBoundary = ctx.boundary ?? "gateway";
   const method = String(ctx.method ?? "GET").toUpperCase();
-  const subPath = normalizeSubPath(ctx.subPath);
 
   // Step 0 — Local desktop bypass check (App Boundary only):
   // Host-local desktop sessions stay functional even when every remote sharing toggle is OFF.
@@ -1016,6 +1076,13 @@ export function authorizeInboundRequest(
   ) {
     return { allowed: true, scope: "runLocal" };
   }
+
+  // Canonicalize subPath strictly before evaluating drain, circuit-breaker, or route/host-admin rules.
+  const canonicalPath = canonicalizeSubPath(ctx.subPath);
+  if (!canonicalPath.ok) {
+    return { allowed: false, status: 400, code: "invalid_input" };
+  }
+  const subPath = canonicalPath.path;
 
   // Step 1 — Mandatory HTTPS transport check:
   if (boundary === "app") {
@@ -1041,6 +1108,9 @@ export function authorizeInboundRequest(
   // Step 4 — Identity & monotonic device generation check:
   if (
     device === null ||
+    typeof device.generation !== "number" ||
+    !Number.isInteger(device.generation) ||
+    device.generation < 1 ||
     (ctx.expectedDeviceGeneration !== undefined &&
       ctx.expectedDeviceGeneration !== null &&
       ctx.expectedDeviceGeneration !== device.generation)
@@ -1048,8 +1118,8 @@ export function authorizeInboundRequest(
     return { allowed: false, status: 401, code: "unauthorized" };
   }
 
-  // Step 5 — Legacy pending confirmation fail-closed check:
-  if (device.migrationState === "legacy-pending-confirmation") {
+  // Step 5 — Explicit migrationState allowlist (fail closed on legacy-pending-confirmation or unknown values):
+  if (device.migrationState !== "explicit" && device.migrationState !== "legacy-migrated") {
     return { allowed: false, status: 403, code: "legacy_confirmation_required" };
   }
 
@@ -1170,7 +1240,9 @@ export function authorizeInboundRequest(
   }
   const libraryId = ctx.libraryId ?? null;
   const shareKey = libraryId ? `${ctx.app}:${libraryId}` : ctx.app;
-  const shareEntry = hostPolicy.capabilities.shareApps[shareKey];
+  const shareEntry = Object.hasOwn(hostPolicy.capabilities.shareApps, shareKey)
+    ? hostPolicy.capabilities.shareApps[shareKey]
+    : undefined;
   if (!shareEntry || !shareEntry.enabled) {
     return {
       allowed: false,

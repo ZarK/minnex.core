@@ -566,6 +566,289 @@ describe("Zero-Trust schema strictness, pairing URL hygiene, and edge cases", ()
     expect(isHostAdminPath("study", "GET", "/api/network/settings")).toBe(false);
   });
 
+  it("blocks host-admin path bypass variants (trailing slash, double slash, dot segments, fragments, percent-encoding) and rejects malformed paths", () => {
+    const policy = defaultSecurityPolicy();
+    policy.capabilities.shareApps["photos:lib_main"] = {
+      enabled: true,
+      app: "photos",
+      libraryId: "lib_main",
+      allowEdits: true,
+      shareGeneration: 1,
+    };
+    policy.capabilities.shareApps.study = {
+      enabled: true,
+      app: "study",
+      libraryId: null,
+      allowEdits: true,
+      shareGeneration: 1,
+    };
+    const photosEditor: PairedDeviceAuthContext = {
+      id: "dev_0000000000000010",
+      label: "Tablet",
+      kind: "mobile-browser",
+      generation: 1,
+      migrationState: "explicit",
+      grants: [
+        {
+          grantId: "grt_0000000000000010",
+          type: "app:edit",
+          target: { kind: "app", app: "photos", libraryId: "lib_main" },
+          generation: 1,
+          grantedAt: "2027-01-01T10:00:00Z",
+        },
+        {
+          grantId: "grt_0000000000000011",
+          type: "app:view",
+          target: { kind: "app", app: "photos", libraryId: "lib_main" },
+          generation: 1,
+          grantedAt: "2027-01-01T10:00:00Z",
+        },
+      ],
+    };
+    const studyEditor: PairedDeviceAuthContext = {
+      id: "dev_0000000000000012",
+      label: "Browser",
+      kind: "browser",
+      generation: 1,
+      migrationState: "explicit",
+      grants: [
+        {
+          grantId: "grt_0000000000000012",
+          type: "app:edit",
+          target: { kind: "app", app: "study", libraryId: null },
+          generation: 1,
+          grantedAt: "2027-01-01T10:00:00Z",
+        },
+      ],
+    };
+
+    const photosBypassCases: Array<[string, string]> = [
+      ["PUT", "/api/app/network/access/"],
+      ["PUT", "//api/app/network/access"],
+      ["PUT", "/api/photos/../app/network/access"],
+      ["PUT", "/api/app/network/%61ccess"],
+      ["PUT", "/api/app/network/%2561ccess"],
+      ["PUT", "/api/app/network/access#fragment"],
+      ["GET", "/api/app/setup/locations/"],
+      ["GET", "/api/app/./setup/../setup/locations/"],
+    ];
+    for (const [method, subPath] of photosBypassCases) {
+      for (const boundary of ["gateway", "app"] as const) {
+        const decision = authorizeInboundRequest(
+          {
+            boundary,
+            isHttps: true,
+            forwardedProto: "https",
+            hasGatewayDeviceHeader: true,
+            authMethod: "app-cookie",
+            method,
+            app: "photos",
+            libraryId: "lib_main",
+            subPath,
+          },
+          policy,
+          photosEditor,
+          "2027-01-01T12:00:00Z",
+        );
+        expect(decision, `photos ${boundary} ${method} ${subPath}`).toEqual({
+          allowed: false,
+          status: 403,
+          code: "device_scope_forbidden",
+        });
+      }
+    }
+
+    const studyBypassCases: Array<[string, string]> = [
+      ["PUT", "/api/network/settings/"],
+      ["PUT", "//api/network/settings"],
+      ["PUT", "/api/foo/../network/settings"],
+      ["PUT", "/api/network/%73ettings"],
+      ["POST", "/api/apps/photos/open/"],
+      ["POST", "/api/apps/photos/%6fpen#frag"],
+    ];
+    for (const [method, subPath] of studyBypassCases) {
+      for (const boundary of ["gateway", "app"] as const) {
+        const decision = authorizeInboundRequest(
+          {
+            boundary,
+            isHttps: true,
+            forwardedProto: "https",
+            hasGatewayDeviceHeader: true,
+            authMethod: "app-cookie",
+            method,
+            app: "study",
+            libraryId: null,
+            subPath,
+          },
+          policy,
+          studyEditor,
+          "2027-01-01T12:00:00Z",
+        );
+        expect(decision, `study ${boundary} ${method} ${subPath}`).toEqual({
+          allowed: false,
+          status: 403,
+          code: "device_scope_forbidden",
+        });
+      }
+    }
+
+    // Malformed percent-encoding, NUL/control chars, and backslashes fail closed (400 invalid_input & isHostAdminPath === true).
+    for (const badPath of [
+      "/api/app/network/%ZZ",
+      "/api/app/network/access%00",
+      "/api/app/network/access%0a",
+      "/api/app\\network\\access",
+      "/api/app/network/%5caccess",
+      "/api/photos\u0000/bad",
+    ]) {
+      expect(isHostAdminPath("photos", "GET", badPath), badPath).toBe(true);
+      expect(
+        authorizeInboundRequest(
+          {
+            boundary: "gateway",
+            isHttps: true,
+            authMethod: "app-cookie",
+            method: "GET",
+            app: "photos",
+            libraryId: "lib_main",
+            subPath: badPath,
+          },
+          policy,
+          photosEditor,
+          "2027-01-01T12:00:00Z",
+        ),
+        badPath,
+      ).toEqual({ allowed: false, status: 400, code: "invalid_input" });
+    }
+  });
+
+  it("blocks prototype pollution via __proto__/constructor/prototype keys and fails closed on unknown migrationState or bad generation", () => {
+    const rawProtoPolicy = JSON.parse(`{
+      "format": "minnex.security-policy/1",
+      "policyVersion": 1,
+      "capabilities": {
+        "runLocal": { "enabled": true },
+        "sendCompute": { "enabled": true, "localOnlyCategories": ["health_medical"] },
+        "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+        "shareApps": {},
+        "allowRemoteAdmin": { "enabled": false }
+      },
+      "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+      "outboundPeers": {
+        "__proto__": {
+          "peerId": "__proto__",
+          "label": "Proto",
+          "enabled": true,
+          "allowedApps": "*",
+          "allowedDataCategories": "*",
+          "peerGeneration": 1
+        }
+      }
+    }`);
+    expect(() => parseSecurityPolicy(rawProtoPolicy)).toThrow(/invalid/);
+
+    const rawConstructorPeer = JSON.parse(`{
+      "format": "minnex.security-policy/1",
+      "policyVersion": 1,
+      "capabilities": {
+        "runLocal": { "enabled": true },
+        "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+        "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+        "shareApps": {},
+        "allowRemoteAdmin": { "enabled": false }
+      },
+      "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+      "outboundPeers": {
+        "constructor": {
+          "peerId": "constructor",
+          "label": "Ctor",
+          "enabled": true,
+          "allowedApps": "*",
+          "allowedDataCategories": "*",
+          "peerGeneration": 1
+        }
+      }
+    }`);
+    expect(() => parseSecurityPolicy(rawConstructorPeer)).toThrow(/invalid/);
+
+    const rawProtoShare = JSON.parse(`{
+      "format": "minnex.security-policy/1",
+      "policyVersion": 1,
+      "capabilities": {
+        "runLocal": { "enabled": true },
+        "sendCompute": { "enabled": false, "localOnlyCategories": ["health_medical"] },
+        "acceptCompute": { "enabled": false, "allowedApps": [], "allowedDataCategories": [] },
+        "shareApps": {
+          "constructor": { "enabled": true, "app": "constructor", "libraryId": null, "allowEdits": false, "shareGeneration": 1 }
+        },
+        "allowRemoteAdmin": { "enabled": false }
+      },
+      "transport": { "requireHttps": true, "tailscaleEnabled": false, "tailscaleOnly": false },
+      "outboundPeers": {}
+    }`);
+    expect(() => parseSecurityPolicy(rawProtoShare)).toThrow(/invalid/);
+
+    // Unparsed device with corrupted/unknown migrationState MUST fail closed (403 legacy_confirmation_required).
+    const policy = defaultSecurityPolicy();
+    policy.capabilities.shareApps.study = {
+      enabled: true,
+      app: "study",
+      libraryId: null,
+      allowEdits: false,
+      shareGeneration: 1,
+    };
+    const badMigrationDevice = {
+      id: "dev_0000000000000020",
+      label: "Corrupted",
+      kind: "browser" as const,
+      generation: 1,
+      migrationState: "corrupted-state" as unknown as PairedDeviceAuthContext["migrationState"],
+      grants: [
+        {
+          grantId: "grt_0000000000000020",
+          type: "app:view" as const,
+          target: { kind: "app" as const, app: "study", libraryId: null },
+          generation: 1,
+          grantedAt: "2027-01-01T10:00:00Z",
+        },
+      ],
+    };
+    expect(
+      authorizeInboundRequest(
+        {
+          boundary: "gateway",
+          isHttps: true,
+          authMethod: "app-cookie",
+          method: "GET",
+          app: "study",
+          subPath: "/",
+        },
+        policy,
+        badMigrationDevice,
+        "2027-01-01T12:00:00Z",
+      ),
+    ).toEqual({ allowed: false, status: 403, code: "legacy_confirmation_required" });
+
+    // Unparsed device with generation <= 0 or non-integer fails closed with 401 unauthorized.
+    for (const badGen of [0, -1, 1.5, Number.NaN]) {
+      expect(
+        authorizeInboundRequest(
+          {
+            boundary: "gateway",
+            isHttps: true,
+            authMethod: "app-cookie",
+            method: "GET",
+            app: "study",
+            subPath: "/",
+          },
+          policy,
+          { ...badMigrationDevice, migrationState: "explicit", generation: badGen },
+          "2027-01-01T12:00:00Z",
+        ),
+      ).toEqual({ allowed: false, status: 401, code: "unauthorized" });
+    }
+  });
+
   it("scrubs pairing secrets from URLs and validates Tailscale IPv4/IPv6 ranges strictly", () => {
     expect(stripPairingSecretsFromUrl("https://host.local:24810/pair?app=photos&code=ABCD-EFGH#code=WXYZ-1234")).toBe(
       "https://host.local:24810/pair?app=photos",

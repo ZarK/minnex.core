@@ -340,7 +340,7 @@ export function parseGatewaySetCookieHeaders(
       throw new Error(`Refusing local launch cookie "${name}" on remote gateway origin.`);
     }
     if (name !== expectedAppCookie && name !== GATEWAY_SUITE_COOKIE_NAME) {
-      if (name.startsWith("minnex_")) {
+      if (name.toLowerCase().startsWith("minnex_")) {
         throw new Error(`Refusing unexpected Minnex gateway cookie "${name}" for app "${expectedApp}".`);
       }
       continue;

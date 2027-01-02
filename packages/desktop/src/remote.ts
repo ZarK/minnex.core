@@ -843,7 +843,18 @@ export async function archiveDamagedRemoteConnectionAndUseLocal(
   try {
     damagedBytes = await fs.readFile(file);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      const record = await writeRemoteConnection(file, emptyRemoteConnection(), expectedApp);
+      return { archivedPath, record };
+    }
+    if (code === "EACCES" || code === "EPERM") {
+      // Unreadable damaged file (e.g. mode 0000): preserve it intact by renaming into the archive path.
+      await ensurePrivateParentDir(path.dirname(archivedPath));
+      await fs.rename(file, archivedPath);
+      if (process.platform !== "win32") {
+        await fs.chmod(archivedPath, 0o600).catch(() => undefined);
+      }
       const record = await writeRemoteConnection(file, emptyRemoteConnection(), expectedApp);
       return { archivedPath, record };
     }
@@ -921,6 +932,12 @@ function extractHostError(bodyText: string): { code?: string; message?: string }
       error?: { code?: unknown; message?: unknown } | string;
     };
     if (parsed && typeof parsed === "object") {
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        return {
+          code: parsed.error.trim(),
+          ...(typeof parsed.message === "string" && parsed.message ? { message: parsed.message } : {}),
+        };
+      }
       if (parsed.error && typeof parsed.error === "object") {
         return {
           ...(typeof parsed.error.code === "string" && parsed.error.code ? { code: parsed.error.code } : {}),
@@ -951,8 +968,9 @@ type VerifiedTlsResult =
   | { ok: false; reasonCode: RemoteProbeFailureCode; reason: string };
 
 /**
- * Establishes a TLS 1.3 connection and verifies server identity (constant-time `certPinSha256` leaf digest or
- * system-trusted CA chain) BEFORE any HTTP request or `Authorization: Bearer` header is ever created or written.
+ * Establishes a TLS 1.2+ connection (preferring TLS 1.3; TLS 1.2 AEAD supported for macOS SecureTransport hosts)
+ * and verifies server identity (constant-time `certPinSha256` leaf digest or system-trusted CA chain) BEFORE any
+ * HTTP request or `Authorization: Bearer` header is ever created or written.
  */
 async function connectVerifiedTlsSocket(
   parsed: ParsedRemoteGatewayUrl,
@@ -972,7 +990,7 @@ async function connectVerifiedTlsSocket(
       host: parsed.hostname,
       port: parsed.port,
       ...(isIpLiteral ? {} : { servername: parsed.hostname }),
-      minVersion: "TLSv1.3",
+      minVersion: "TLSv1.2",
       rejectUnauthorized: expectedPin === null,
     });
 
@@ -1007,12 +1025,12 @@ async function connectVerifiedTlsSocket(
 
     const onSecureConnect = () => {
       const negotiatedProtocol = tlsSocket.getProtocol?.() ?? "";
-      if (negotiatedProtocol !== "TLSv1.3") {
+      if (negotiatedProtocol !== "TLSv1.3" && negotiatedProtocol !== "TLSv1.2") {
         tlsSocket.destroy();
         finish({
           ok: false,
           reasonCode: "cert_untrusted",
-          reason: `Expected TLSv1.3 but negotiated ${negotiatedProtocol || "unknown"}.`,
+          reason: `Expected TLSv1.2 or TLSv1.3 but negotiated ${negotiatedProtocol || "unknown"}.`,
         });
         return;
       }
@@ -1637,6 +1655,7 @@ export class RemoteConnectionController {
     if (persist && options.persistMode) {
       await this.enqueueWrite(selectionId, async () => {
         const state = await readRemoteConnectionState(this.file, this.app);
+        if (!this.isSelectionCurrent(selectionId)) return null;
         if (state.status === "damaged") return null;
         return writeRemoteConnection(
           this.file,
@@ -1736,6 +1755,7 @@ export class RemoteConnectionController {
     if (persist) {
       await this.enqueueWrite(selectionId, async () => {
         const state = await readRemoteConnectionState(this.file, this.app);
+        if (!this.isSelectionCurrent(selectionId)) return null;
         if (state.status === "damaged") return null;
         if (state.status === "ok" && state.record.mode === "remote") {
           return writeRemoteConnection(
@@ -1823,7 +1843,13 @@ export class RemoteConnectionController {
     this.activeConfig = null;
     this.activeConnectOptions = {};
     const written = await this.enqueueWrite(selectionId, async () => {
-      return switchConnectionMode(this.file, this.app, "local");
+      const current = await readRemoteConnection(this.file, this.app);
+      if (!this.isSelectionCurrent(selectionId)) return null;
+      return writeRemoteConnection(
+        this.file,
+        { format: REMOTE_CONNECTION_FORMAT, mode: "local", remote: current.remote },
+        this.app,
+      );
     });
     const record = written ?? emptyRemoteConnection();
     if (!this.isSelectionCurrent(selectionId)) return record;
