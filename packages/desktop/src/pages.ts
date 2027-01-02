@@ -9,6 +9,7 @@ export const SHELL_SCHEME = "minnex-shell";
 export const CRASH_URL = `${SHELL_SCHEME}://app/crash`;
 export const MISSING_FOLDER_URL = `${SHELL_SCHEME}://app/missing-folder`;
 export const RECONNECT_URL = `${SHELL_SCHEME}://app/reconnect`;
+export const DAMAGED_REMOTE_URL = `${SHELL_SCHEME}://app/damaged-remote`;
 export const ABOUT_URL = `${SHELL_SCHEME}://app/about`;
 export const RECONNECT_RETRY_MS = 10_000;
 export const SHELL_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'";
@@ -213,10 +214,47 @@ export interface ReconnectInfo {
   lastConnectedAt?: string | null;
   /** Failure reason shown to the user (for example connection timeout or certificate mismatch). */
   reason: string;
-  /** Machine-readable failure code (for example timeout, unreachable, cert_mismatch). */
+  /** Machine-readable failure code (for example timeout, unreachable, cert_mismatch, auth_revoked, permission_denied). */
   reasonCode?: string;
+  /** Exact host policy or gateway error code when available (for example app_sharing_disabled, grant_missing). */
+  hostErrorCode?: string;
   /** Automatic background retry interval in seconds. Defaults to 10. */
   retryIntervalSeconds?: number;
+}
+
+export interface DamagedRemoteInfo {
+  productName: string;
+  /** Path to the damaged remote-connection.json preserved untouched on disk. */
+  filePath: string;
+  /** Plain-language description of why the saved file could not be read. */
+  reason: string;
+}
+
+/**
+ * Recovery screen shown when `remote-connection.json` exists on disk but cannot be parsed or validated.
+ * Preserves the damaged file untouched and requires an explicit user choice before opening the local library.
+ */
+export function damagedRemotePageHtml(info: DamagedRemoteInfo): string {
+  const heading = "Cannot read saved remote connection";
+  const detailsHtml = [
+    `<dt>Saved file</dt><dd class="code">${escapeHtml(info.filePath)}</dd>`,
+    `<dt>Details</dt><dd>${escapeHtml(info.reason)}</dd>`,
+  ].join("");
+  const body = `
+<h1>${escapeHtml(heading)}</h1>
+<p>Your saved remote connection file could not be read. Nothing was deleted.</p>
+<p class="muted">You can try reading it again, pair with your remote computer again, or archive this file and open the local library on this computer.</p>
+<dl class="details">${detailsHtml}</dl>
+<div class="actions">
+  <button class="primary" id="retry" autofocus>Try again</button>
+  <button id="change-connection">Pair with remote computer again</button>
+  <button id="use-local">Open local library on this computer</button>
+</div>`;
+  const script = `
+document.getElementById('retry').addEventListener('click', () => window.minnexShell.retryRemote());
+document.getElementById('change-connection').addEventListener('click', () => window.minnexShell.changeConnection());
+document.getElementById('use-local').addEventListener('click', () => window.minnexShell.archiveDamagedRemoteAndUseLocal());`;
+  return page(`${heading}: ${info.productName}`, body, script);
 }
 
 /**
@@ -232,6 +270,7 @@ export function reconnectPageHtml(info: ReconnectInfo): string {
   const lastSeenText = info.lastConnectedAt ? info.lastConnectedAt : "Never connected";
   const rows: Array<[string, string, boolean?]> = [
     ["Gateway", `${info.gatewayUrl} (${gatewayPath})`, true],
+    ...(info.hostErrorCode ? [["Policy code", info.hostErrorCode, true] as [string, string, boolean]] : []),
     ["LAN IP", lanList.length > 0 ? lanList.join(", ") : "None recorded", true],
     ["VPN / Tailscale IP", vpnList.length > 0 ? vpnList.join(", ") : "None recorded", true],
     ["Hardware & OS", info.hardwareSummary || "Unknown"],
@@ -245,7 +284,15 @@ export function reconnectPageHtml(info: ReconnectInfo): string {
   const retryNote =
     info.reasonCode === "cert_mismatch" || info.reasonCode === "cert_untrusted"
       ? "Automatic retry is paused until the certificate issue is resolved."
-      : `Checking again automatically every ${escapeHtml(retrySeconds)} seconds.`;
+      : info.reasonCode === "auth_revoked"
+        ? "Automatic retry is paused. This device is no longer authorized on the remote computer. Pair again to reconnect."
+        : info.reasonCode === "permission_denied"
+          ? "Automatic retry is paused. The remote computer denied access under its current sharing policy."
+          : info.reasonCode === "insecure_storage_backend"
+            ? "Automatic retry is paused. Configure an OS keyring to save paired connections across restarts."
+            : info.reasonCode && info.reasonCode !== "timeout" && info.reasonCode !== "unreachable"
+              ? "Automatic retry is paused until this connection issue is resolved."
+              : `Checking again automatically every ${escapeHtml(retrySeconds)} seconds.`;
   const body = `
 <h1>Cannot reach ${escapeHtml(info.friendlyName)}</h1>
 <p>${escapeHtml(info.productName)} could not connect to <span class="code">${escapeHtml(gatewayPath)}</span> on ${escapeHtml(info.friendlyName)}.</p>

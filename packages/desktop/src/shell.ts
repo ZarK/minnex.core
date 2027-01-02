@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { BrowserWindow, Menu, app, dialog, ipcMain, protocol, safeStorage, session, shell, type MenuItemConstructorOptions } from "electron";
 import { currentMinnexPaths, electronPaths, isAppId, locationsFilePath, markCacheFolder, minnexPaths, setAppLocations } from "@tjalve/minnex-storage";
 import { desktopProgram } from "./cli-shim.js";
-import { checkSafeStorage, cookieKeyFailureNeedsNewProcess, remoteTokenCookieDetails, setTokenCookie, tokenCookieDetails } from "./cookie.js";
+import { checkSafeStorage, cookieKeyFailureNeedsNewProcess, setTokenCookie, tokenCookieDetails } from "./cookie.js";
 import { FOLDER_PICKER_CHANNEL, handlePickFolderRequest } from "./folder-picker.js";
 import { assertOutsideInstall, packagedInstallDirectory, type ShellPaths } from "./home.js";
 import { createMdnsBrowser, type MdnsBrowser, type MdnsBrowserOptions } from "./mdns.js";
@@ -21,6 +21,7 @@ import {
 import {
   ABOUT_URL,
   CRASH_URL,
+  DAMAGED_REMOTE_URL,
   MISSING_FOLDER_URL,
   RECONNECT_URL,
   SHELL_CSP,
@@ -28,6 +29,7 @@ import {
   STARTING_URL,
   aboutPageHtml,
   crashPageHtml,
+  damagedRemotePageHtml,
   formatServicesProgressStatus,
   missingFolderPageHtml,
   parseNotices,
@@ -40,12 +42,14 @@ import {
 import { isAllowedAppUrl, isAllowedExternalUrl, isAllowedRemoteAppUrl, parseRemoteGatewayUrl, type DataFolderProblem, type ReadyAnnouncement } from "./ready-line.js";
 import {
   RemoteConnectionController,
+  archiveDamagedRemoteConnectionAndUseLocal,
+  exchangeRemoteGatewaySession,
   probeRemoteGateway,
-  readRemoteConnection,
+  readRemoteConnectionState,
   remoteConnectionFilePath,
-  unsealRemoteToken,
   verifyCertificatePin,
   type ConnectionMode,
+  type RemoteConnectionReadState,
   type RemoteGatewayConfig,
 } from "./remote.js";
 import { installServices, serviceTarget, servicesAction, uninstallServices, type InstallServicesResult, type UninstallServicesResult } from "./services.js";
@@ -96,6 +100,7 @@ export type ShellEvent =
   | { type: "updates-unavailable"; reason: string }
   | { type: "remote-connected"; url: string; friendlyName: string; version: string }
   | { type: "remote-unreachable"; reconnect: ReconnectInfo; window: BrowserWindow }
+  | { type: "remote-connection-damaged"; path: string; reason: string; window: BrowserWindow }
   | { type: "connection-mode-changed"; mode: ConnectionMode }
   | { type: "change-connection-requested" }
   | { type: "folder-picked"; path: string | null }
@@ -272,6 +277,7 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
     if (event.type === "page-loaded" && isAllowedCurrentAppUrl(event.url)) outcome = pageOutcome(event.status);
     else if (event.type === "crash-screen") outcome = { ok: false, reason: event.reason };
     else if (event.type === "missing-folder-screen") outcome = { ok: false, reason: `Data folder ${event.problem.code}: ${event.problem.folder}` };
+    else if (event.type === "remote-connection-damaged") outcome = { ok: false, reason: `Damaged remote connection file: ${event.reason}` };
     else if (event.type === "single-instance-refused") outcome = { ok: false, reason: "Another instance of the app runs." };
     if (!outcome) return;
     const win = "window" in event ? event.window : null;
@@ -315,6 +321,8 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
   let crashHtml = "";
   let missingFolderHtml = "";
   let reconnectHtml = "";
+  let damagedRemoteHtml = "";
+  let damagedRemoteState: Extract<RemoteConnectionReadState, { status: "damaged" }> | null = null;
   let aboutHtml = "";
   let startupStatus = `Starting ${productName}...`;
   let shuttingDown = false;
@@ -335,47 +343,45 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
     file: remoteFile,
     app: options.app,
     productName,
+    safeStorage,
+    timeoutMs: options.remoteTimeoutMs,
     retryIntervalMs: options.remoteRetryIntervalMs,
-    probe: (cfg) => probeRemoteGateway(cfg, options.app, { timeoutMs: options.remoteTimeoutMs }),
-    onConnected: async ({ config, version }) => {
-      if (shuttingDown) return;
+    probe: (cfg, probeOptions) => probeRemoteGateway(cfg, options.app, probeOptions),
+    exchangeSession: (cfg, bearerToken, exchangeOptions) =>
+      exchangeRemoteGatewaySession(cfg, options.app, bearerToken, exchangeOptions),
+    applySessionCookies: async (cookies, _config, selectionId) => {
+      if (shuttingDown || !remoteController.isSelectionCurrent(selectionId)) return;
       if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
       const ses = mainWindow.webContents.session;
-      let token: string;
       try {
-        token = await unsealRemoteToken(safeStorage, config.encryptedToken);
+        await setTokenCookie(
+          async () => {
+            for (const cookie of cookies) {
+              if (shuttingDown || !remoteController.isSelectionCurrent(selectionId)) return;
+              await ses.cookies.set(cookie);
+            }
+          },
+          options.cookieTimeoutMs ?? 60_000,
+        );
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        log(`Remote credential could not be decrypted: ${message}`);
-        await showReconnect({
-          productName,
-          app: options.app,
-          friendlyName: config.friendlyName,
-          gatewayUrl: config.url,
-          lanIps: config.lanIps,
-          vpnIps: config.vpnIps,
-          hardwareSummary: config.hardwareSummary,
-          appVersion: config.appVersion,
-          itemCount: config.itemCount ?? null,
-          lastConnectedAt: config.lastConnectedAt ?? null,
-          reason: `Stored remote credential could not be decrypted: ${message}`,
-          reasonCode: "auth_failed",
-        });
-        return;
-      }
-      try {
-        await setTokenCookie(() => ses.cookies.set(remoteTokenCookieDetails(options.app, config.url, token)), options.cookieTimeoutMs ?? 60_000);
-      } catch (error) {
+        if (shuttingDown || !remoteController.isSelectionCurrent(selectionId)) return;
         const message = error instanceof Error ? error.message : String(error);
         log(`Remote session cookie was not stored: ${message}`);
         await showCrash(message, undefined, []);
-        return;
+        throw error;
       }
+    },
+    onConnected: async ({ config, version, selectionId }) => {
+      if (shuttingDown || !remoteController.isSelectionCurrent(selectionId)) return;
+      if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
       activeRemote = config;
       mode = "remote";
       reconnectHtml = "";
+      damagedRemoteHtml = "";
+      damagedRemoteState = null;
       log(`Connected to paired remote gateway ${config.url} (${config.friendlyName}, version ${version}).`);
       emit({ type: "remote-connected", url: config.url, friendlyName: config.friendlyName, version });
+      if (shuttingDown || !remoteController.isSelectionCurrent(selectionId)) return;
       await mainWindow.loadURL(config.url).catch((error: unknown) => {
         log(`The remote app page did not load: ${error instanceof Error ? error.message : String(error)}`);
       });
@@ -385,9 +391,12 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
       await showReconnect(reconnect);
     },
     onUseLocal: async () => {
+      if (shuttingDown) return;
       activeRemote = null;
       mode = "local";
       reconnectHtml = "";
+      damagedRemoteHtml = "";
+      damagedRemoteState = null;
       emit({ type: "connection-mode-changed", mode: "local" });
       setStartupStatus(`Starting ${productName}...`);
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -448,7 +457,18 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
       mainWindow = createMainWindow();
       if (mode === "remote" && activeRemote) void mainWindow.loadURL(activeRemote.url);
       else if (port !== null && server && !server.exited) void loadApp();
-      else void mainWindow.loadURL(missingFolderHtml ? MISSING_FOLDER_URL : crashHtml ? CRASH_URL : reconnectHtml ? RECONNECT_URL : STARTING_URL);
+      else
+        void mainWindow.loadURL(
+          damagedRemoteHtml
+            ? DAMAGED_REMOTE_URL
+            : missingFolderHtml
+              ? MISSING_FOLDER_URL
+              : crashHtml
+                ? CRASH_URL
+                : reconnectHtml
+                  ? RECONNECT_URL
+                  : STARTING_URL,
+        );
     } else focus();
   });
 
@@ -514,13 +534,17 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
       void showCrash(`The window stopped (${details.reason}).`, details.exitCode, server?.tail() ?? []);
     });
     win.on("closed", () => {
-      if (mainWindow === win) mainWindow = null;
+      if (mainWindow === win) {
+        mainWindow = null;
+        remoteController.cancelSelection();
+      }
     });
     return win;
   }
 
   async function showReconnect(reconnect: ReconnectInfo): Promise<void> {
     port = null;
+    damagedRemoteHtml = "";
     reconnectHtml = reconnectPageHtml(reconnect);
     log(`Reconnect screen for ${reconnect.friendlyName} (${reconnect.gatewayUrl}): ${reconnect.reason}`);
     if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
@@ -528,6 +552,20 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
     await win.loadURL(RECONNECT_URL).catch((error: unknown) => log(`The reconnect screen did not load: ${String(error)}`));
     if (!win.isVisible()) win.show();
     emit({ type: "remote-unreachable", reconnect, window: win });
+  }
+
+  async function showDamagedRemote(state: Extract<RemoteConnectionReadState, { status: "damaged" }>): Promise<void> {
+    port = null;
+    activeRemote = null;
+    reconnectHtml = "";
+    damagedRemoteState = state;
+    damagedRemoteHtml = damagedRemotePageHtml({ productName, filePath: state.path, reason: state.reason });
+    log(`Damaged remote connection file preserved at ${state.path}: ${state.reason}`);
+    if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
+    const win = mainWindow;
+    await win.loadURL(DAMAGED_REMOTE_URL).catch((error: unknown) => log(`The damaged-remote screen did not load: ${String(error)}`));
+    if (!win.isVisible()) win.show();
+    emit({ type: "remote-connection-damaged", path: state.path, reason: state.reason, window: win });
   }
 
   async function showCrash(reason: string, code: number | null | undefined, output: string[]): Promise<void> {
@@ -579,14 +617,16 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
 
   async function launch(): Promise<void> {
     if (shuttingDown) return;
-    let connection;
-    try {
-      connection = await readRemoteConnection(remoteFile, options.app);
-    } catch (error) {
-      log(`Could not read remote-connection.json, falling back to local mode: ${error instanceof Error ? error.message : String(error)}`);
-      connection = null;
+    const connectionState = await readRemoteConnectionState(remoteFile, options.app, { safeStorage });
+    if (connectionState.status === "damaged") {
+      // Never silently fall back to the local library or overwrite a damaged remote-connection.json.
+      await showDamagedRemote(connectionState);
+      return;
     }
-    if (connection && connection.mode === "remote" && connection.remote) {
+    damagedRemoteState = null;
+    damagedRemoteHtml = "";
+    const connection = connectionState.record;
+    if (connection.mode === "remote" && connection.remote) {
       mode = "remote";
       activeRemote = connection.remote;
       log(`Connecting to paired remote computer ${connection.remote.friendlyName} (${connection.remote.url}); skipping local server.`);
@@ -685,6 +725,8 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
       crashHtml = "";
       missingFolderHtml = "";
       reconnectHtml = "";
+      damagedRemoteHtml = "";
+      damagedRemoteState = null;
       if (previous && !previous.exited) {
         log("Stopping the server for a restart.");
         await previous.stop();
@@ -927,11 +969,13 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
             ? missingFolderHtml
             : pathname === "/reconnect"
               ? reconnectHtml
-              : pathname === "/about"
-                ? aboutHtml
-                : pathname === "/starting"
-                  ? startingPageHtml(productName, startupStatus)
-                  : "";
+              : pathname === "/damaged-remote"
+                ? damagedRemoteHtml
+                : pathname === "/about"
+                  ? aboutHtml
+                  : pathname === "/starting"
+                    ? startingPageHtml(productName, startupStatus)
+                    : "";
       if (!html) return new Response("Not found", { status: 404 });
       return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": SHELL_CSP } });
     });
@@ -955,6 +999,10 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
     });
     ipcMain.handle("minnex-shell:retry-remote", (event) => {
       if (!isShellPage(event.senderFrame?.url) || event.sender !== mainWindow?.webContents) return false;
+      if (damagedRemoteState !== null) {
+        void restart();
+        return true;
+      }
       void remoteController.retryNow();
       return true;
     });
@@ -966,7 +1014,25 @@ export function startDesktopApp(options: DesktopAppOptions): DesktopShell | null
     });
     ipcMain.handle("minnex-shell:use-local-library", (event) => {
       if (!isShellPage(event.senderFrame?.url) || event.sender !== mainWindow?.webContents) return false;
+      if (damagedRemoteState !== null) return false;
       void remoteController.useLocalLibrary();
+      return true;
+    });
+    ipcMain.handle("minnex-shell:archive-damaged-remote-use-local", async (event) => {
+      if (event.senderFrame?.url !== DAMAGED_REMOTE_URL || event.sender !== mainWindow?.webContents) return false;
+      if (damagedRemoteState === null) return false;
+      const { archivedPath } = await archiveDamagedRemoteConnectionAndUseLocal(remoteFile, options.app);
+      log(`Archived damaged remote connection file to ${archivedPath} and switched to local library.`);
+      damagedRemoteState = null;
+      damagedRemoteHtml = "";
+      activeRemote = null;
+      mode = "local";
+      emit({ type: "connection-mode-changed", mode: "local" });
+      setStartupStatus(`Starting ${productName}...`);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadURL(STARTING_URL).catch(() => undefined);
+      }
+      await launchLocal();
       return true;
     });
     const missingFolderContext = () => ({

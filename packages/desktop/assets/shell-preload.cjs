@@ -14,6 +14,7 @@ if (location.protocol === "minnex-shell:") {
       retryRemote: () => ipcRenderer.invoke("minnex-shell:retry-remote"),
       changeConnection: () => ipcRenderer.invoke("minnex-shell:change-connection"),
       useLocalLibrary: () => ipcRenderer.invoke("minnex-shell:use-local-library"),
+      archiveDamagedRemoteAndUseLocal: () => ipcRenderer.invoke("minnex-shell:archive-damaged-remote-use-local"),
       tryAgain: () => ipcRenderer.invoke("minnex-shell:try-again"),
       chooseDataFolder: () => ipcRenderer.invoke("minnex-shell:choose-data-folder"),
       resetDataFolder: () => ipcRenderer.invoke("minnex-shell:reset-data-folder"),

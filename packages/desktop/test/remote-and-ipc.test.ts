@@ -20,6 +20,7 @@ import {
   probeRemoteGateway,
   readRemoteConnection,
   remoteConnectionFilePath,
+  sealRemoteCredential,
   sealRemoteToken,
   switchConnectionMode,
   unsealRemoteToken,
@@ -198,25 +199,26 @@ describe("remote gateway URLs, cookies, and persisted pairing", () => {
     expect(isAllowedRemoteAppUrl("http://studio.example:8443/photos/", "https://studio.example:8443/photos/", "photos")).toBe(false);
   });
 
-  it("scopes paired remote cookies to Secure, HttpOnly, SameSite=Strict, Path=/<app>/", () => {
+  it("scopes paired remote gateway cookies to Secure, HttpOnly, SameSite=Lax, Path=/<app>/ using minnex_<app>_gw", () => {
     expect(isRemoteToken(token)).toBe(true);
     expect(isRemoteToken("short")).toBe(false);
     expect(remoteTokenCookieDetails("photos", "https://studio.example:8443/photos/", token)).toEqual({
       url: "https://studio.example:8443/photos/",
-      name: "minnex_photos_token",
+      name: "minnex_photos_gw",
       value: token,
       path: "/photos/",
       httpOnly: true,
       secure: true,
-      sameSite: "strict",
+      sameSite: "lax",
     });
     expect(() => remoteTokenCookieDetails("photos", "http://studio.example:8443/photos/", token)).toThrow(/https/);
     expect(() => remoteTokenCookieDetails("photos", "https://studio.example:8443/finance/", token)).toThrow(/https/);
     expect(() => remoteTokenCookieDetails("photos", "https://studio.example:8443/photos/", "bad")).toThrow(/token/);
   });
 
-  it("seals remote tokens with safeStorage, persists remote-connection.json, and preserves pairing when switching to local mode", async () => {
+  it("seals remote tokens with safeStorage, persists remote-connection.json v2, and preserves pairing when switching to local mode", async () => {
     const sealed = await sealRemoteToken(fakeSafeStorage, token);
+    const credential = await sealRemoteCredential(fakeSafeStorage, token);
     expect(Buffer.from(sealed, "base64").includes(Buffer.from(token))).toBe(false);
     expect(await unsealRemoteToken(fakeSafeStorage, sealed)).toBe(token);
 
@@ -236,7 +238,7 @@ describe("remote gateway URLs, cookies, and persisted pairing", () => {
         remote: {
           url: "https://studio.example:8443/photos",
           certPinSha256: pin.toUpperCase().replace(/(..)(?=.)/g, "$1:"),
-          encryptedToken: sealed,
+          credential,
           friendlyName: "Studio Workstation",
           lanIps: ["198.51.100.14"],
           vpnIps: ["203.0.113.42"],
@@ -255,7 +257,7 @@ describe("remote gateway URLs, cookies, and persisted pairing", () => {
     const localMode = await switchConnectionMode(file, "photos", "local");
     expect(localMode.mode).toBe("local");
     expect(localMode.remote?.friendlyName).toBe("Studio Workstation");
-    expect(localMode.remote?.encryptedToken).toBe(sealed);
+    expect(localMode.remote?.credential.ciphertextBase64).toBe(sealed);
   });
 });
 
@@ -352,7 +354,8 @@ describe("TLS 1.3 pinned gateway probe, reconnect diagnostics, and auto-recovery
 
   it("renders reconnect diagnostics HTML with all machine details and recovers automatically when the TLS gateway comes online", async () => {
     const cert = generateTestTlsIdentity("home-server.example");
-    const sealed = await sealRemoteToken(fakeSafeStorage, "t".repeat(43));
+    const remoteToken = "t".repeat(43);
+    const credential = await sealRemoteCredential(fakeSafeStorage, remoteToken);
 
     // Reserve an ephemeral loopback port, then close it so the first connect fails as unreachable.
     const probeServer = https.createServer({ key: cert.keyPem, cert: cert.certPem, minVersion: "TLSv1.3" });
@@ -363,7 +366,7 @@ describe("TLS 1.3 pinned gateway probe, reconnect diagnostics, and auto-recovery
     const config: RemoteGatewayConfig = {
       url: `https://127.0.0.1:${port}/photos/`,
       certPinSha256: cert.pinSha256,
-      encryptedToken: sealed,
+      credential,
       friendlyName: "Living Room <Server>",
       lanIps: ["198.51.100.25"],
       vpnIps: ["203.0.113.88"],
@@ -387,6 +390,7 @@ describe("TLS 1.3 pinned gateway probe, reconnect diagnostics, and auto-recovery
       file,
       app: "photos",
       productName: "Minnex Photos",
+      safeStorage: fakeSafeStorage,
       retryIntervalMs: 80,
       now: () => "2026-12-15T20:00:00Z",
       onUnreachable: (info) => {
@@ -406,7 +410,8 @@ describe("TLS 1.3 pinned gateway probe, reconnect diagnostics, and auto-recovery
         expect(html).toContain('id="change-connection"');
         expect(html).toContain('id="use-local"');
       },
-      onConnected: ({ version }) => {
+      onConnected: ({ version, cookies }) => {
+        expect(cookies.map((c) => c.name)).toEqual(["minnex_photos_gw"]);
         connectedVersion = version;
         recoveredResolve?.();
       },
@@ -424,8 +429,26 @@ describe("TLS 1.3 pinned gateway probe, reconnect diagnostics, and auto-recovery
         { key: cert.keyPem, cert: cert.certPem, minVersion: "TLSv1.3" },
         (req, res) => {
           if (req.url === "/photos/health") {
+            if (req.headers.authorization !== `Bearer ${remoteToken}`) {
+              res.writeHead(401, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { code: "unauthorized" } }));
+              return;
+            }
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify({ status: "ok", app: "photos", version: "1.5.0" }));
+            return;
+          }
+          if (req.method === "POST" && req.url === "/pair/session") {
+            if (req.headers.authorization !== `Bearer ${remoteToken}`) {
+              res.writeHead(401, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { code: "unauthorized" } }));
+              return;
+            }
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "set-cookie": `minnex_photos_gw=${remoteToken}; Path=/photos/; Secure; HttpOnly; SameSite=Lax`,
+            });
+            res.end(JSON.stringify({ app: "photos", cookiePath: "/photos/" }));
             return;
           }
           res.writeHead(404);
@@ -640,6 +663,7 @@ describe("native folder chooser IPC and preload isolation", () => {
     const shellPage = runPreload("minnex-shell://app/reconnect");
     expect(Object.keys(shellPage.exposed)).toEqual(["minnexShell"]);
     expect(Object.keys(shellPage.exposed.minnexShell!).sort()).toEqual([
+      "archiveDamagedRemoteAndUseLocal",
       "changeConnection",
       "chooseDataFolder",
       "onStartupStatus",
