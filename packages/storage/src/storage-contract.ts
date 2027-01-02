@@ -258,7 +258,14 @@ export function matchRelativeGlob(relativePath: string, pattern: string): boolea
 }
 
 function isTransientOrSidecar(relativePath: string, sqlitePaths: ReadonlySet<string>): boolean {
-  if (relativePath.endsWith(".restoring") || relativePath.endsWith(".tmp") || relativePath.endsWith(".partial")) {
+  if (relativePath === ".backups" || relativePath.startsWith(".backups/")) {
+    return true;
+  }
+  if (
+    relativePath === "migration-journal.json" ||
+    relativePath.startsWith("migration-journal.json.") ||
+    relativePath === "migration.lock"
+  ) {
     return true;
   }
   for (const dbPath of sqlitePaths) {
@@ -271,7 +278,8 @@ function isTransientOrSidecar(relativePath: string, sqlitePaths: ReadonlySet<str
 
 /**
  * Resolves every regular file inside `dataDir` that belongs in a pre-migration snapshot according to `contract`.
- * Strictly excludes `.backups/**`, symlinks, SQLite WAL/SHM/journal sidecars, and transient `.restoring`/`.tmp`/`.partial` files.
+ * Strictly excludes `.backups/**`, symlinks, and declared SQLite `-wal`/`-shm`/`-journal` sidecars.
+ * Never excludes user files based on filename suffixes such as `.restoring`, `.tmp`, or `.partial`.
  */
 export async function resolveBackupTargets(dataDir: string, contract: StorageContract): Promise<ResolvedBackupTarget[]> {
   const validated = parseStorageContract(contract);

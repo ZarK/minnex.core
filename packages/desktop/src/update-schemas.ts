@@ -22,10 +22,21 @@ export const SIGNING_CERT_FORMAT = "minnex.signing-cert/1";
 export const KEY_REVOCATION_FORMAT = "minnex.key-revocation/1";
 export const RELEASE_MANIFEST_FORMAT = "minnex.release-manifest/1";
 export const UPDATE_FEED_FORMAT = "minnex.update-feed/1";
+export const UPDATE_TIMESTAMP_FORMAT = "minnex.update-timestamp/1";
+export const UPDATE_POLICY_FORMAT = "minnex.update-policy/1";
 export const ENCRYPTED_KEY_BUNDLE_FORMAT = "minnex.encrypted-key-bundle/1";
 export const PENDING_MIGRATION_UPDATE_FORMAT = "minnex.pending-migration-update/1";
 export const UPDATE_SETTINGS_SCHEMA_V1 = "minnex.updates/1";
 export const UPDATE_SETTINGS_SCHEMA_V2 = "minnex.updates/2";
+
+export const CLOCK_SKEW_TOLERANCE_MS = 300_000; // 5 minutes
+export const MAX_TIMESTAMP_VALIDITY_DAYS = 14;
+export const DEFAULT_TIMESTAMP_VALIDITY_DAYS = 7;
+export const DEFAULT_FEED_VALIDITY_DAYS = 30;
+export const MAX_FEED_VALIDITY_DAYS = 90;
+
+export const SIGNING_CERT_PURPOSES = ["update-feed-signing", "update-timestamp-signing"] as const;
+export type SigningCertPurpose = (typeof SIGNING_CERT_PURPOSES)[number];
 
 export const UPDATE_CATEGORIES = ["silent", "recommended", "security", "migration", "manual"] as const;
 export type UpdateCategory = (typeof UPDATE_CATEGORIES)[number];
@@ -63,7 +74,7 @@ export interface ReleaseSigningCertUnsigned {
   format: typeof SIGNING_CERT_FORMAT;
   keyId: string;
   issuerRootKeyId: string;
-  purpose: "update-feed-signing";
+  purpose: SigningCertPurpose;
   notBefore: string;
   notAfter: string;
   publicKeys: HybridPublicKeys;
@@ -84,6 +95,7 @@ export interface KeyRevocationListUnsigned {
   issuerRootKeyId: string;
   sequence: number;
   publishedAt: string;
+  expiresAt?: string;
   revokedKeys: RevokedKeyEntry[];
 }
 
@@ -144,6 +156,7 @@ export interface UpdateFeedDocumentUnsigned {
   app: string;
   feedSequence: number;
   publishedAt: string;
+  expiresAt?: string;
   revocationsUrl: string;
   channels: {
     latest: FeedChannelHead;
@@ -155,6 +168,36 @@ export interface UpdateFeedDocumentUnsigned {
 
 export interface UpdateFeedDocument extends UpdateFeedDocumentUnsigned {
   signatures: HybridSignatures;
+}
+
+export interface UpdateTimestampDescriptor {
+  sequence: number;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface UpdateTimestampDocumentUnsigned {
+  format: typeof UPDATE_TIMESTAMP_FORMAT;
+  app: string;
+  timestampSequence: number;
+  publishedAt: string;
+  expiresAt: string;
+  feed: UpdateTimestampDescriptor;
+  revocations: UpdateTimestampDescriptor;
+  signingCert: ReleaseSigningCert;
+}
+
+export interface UpdateTimestampDocument extends UpdateTimestampDocumentUnsigned {
+  signatures: HybridSignatures;
+}
+
+export interface UpdatePolicyDocument {
+  format: typeof UPDATE_POLICY_FORMAT;
+  app: string;
+  stage: 0 | 1;
+  feedUrl: string;
+  revocationsUrl: string;
+  timestampUrl: string;
 }
 
 export interface RolledBackVersionRecord {
@@ -175,7 +218,13 @@ export interface UpdateSettingsV2 {
   channel: UpdateFeedChannel;
   lastCheckedAt: string | null;
   lastFeedSequence: number;
+  lastFeedSha256: string | null;
   lastRevocationSequence: number;
+  lastRevocationSha256: string | null;
+  lastTimestampSequence: number;
+  lastTimestampSha256: string | null;
+  cachedRevokedKeyIds: string[];
+  cachedRevocationsVerifiedAt: string | null;
   initialCheckSent: boolean;
   rolledBackVersions: Record<string, RolledBackVersionRecord>;
   pausedSurfaces: PausedSurfaceRecord[];
@@ -183,12 +232,15 @@ export interface UpdateSettingsV2 {
 
 const APP_ID_RE = /^[a-z][a-z0-9]*$/;
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
-const RELEASE_KEY_ID_RE = /^release-[0-9]{4}-v[0-9]+$/;
+const RELEASE_KEY_ID_RE = /^(?:release|timestamp)-[0-9]{4}-v[0-9]+$/;
 const ROOT_KEY_ID_RE = /^root-[0-9]{4}-v[0-9]+$/;
 const ADVISORY_ID_RE = /^(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}|CVE-[0-9]{4}-[0-9]{4,}|MINNEX-SA-[0-9]{4}-[0-9]{3})$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const MAX_CERT_VALIDITY_MS = 370 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_TIMESTAMP_VALIDITY_MS = MAX_TIMESTAMP_VALIDITY_DAYS * DAY_MS;
+const MAX_FEED_VALIDITY_MS = MAX_FEED_VALIDITY_DAYS * DAY_MS;
 
 export interface ParsedSemver {
   major: number;
@@ -340,13 +392,13 @@ export function parseSigningCert(value: unknown, label = "signingCert"): Release
     throw new Error(`${label}.format must be "${SIGNING_CERT_FORMAT}".`);
   }
   if (typeof obj.keyId !== "string" || !RELEASE_KEY_ID_RE.test(obj.keyId)) {
-    throw new Error(`${label}.keyId must match release-YYYY-vN.`);
+    throw new Error(`${label}.keyId must match release-YYYY-vN or timestamp-YYYY-vN.`);
   }
   if (typeof obj.issuerRootKeyId !== "string" || !ROOT_KEY_ID_RE.test(obj.issuerRootKeyId)) {
     throw new Error(`${label}.issuerRootKeyId must match root-YYYY-vN.`);
   }
-  if (obj.purpose !== "update-feed-signing") {
-    throw new Error(`${label}.purpose must be "update-feed-signing".`);
+  if (typeof obj.purpose !== "string" || !(SIGNING_CERT_PURPOSES as readonly string[]).includes(obj.purpose)) {
+    throw new Error(`${label}.purpose must be one of: ${SIGNING_CERT_PURPOSES.join(", ")}.`);
   }
   const notBefore = assertIsoDateTime(obj.notBefore, `${label}.notBefore`);
   const notAfter = assertIsoDateTime(obj.notAfter, `${label}.notAfter`);
@@ -363,7 +415,7 @@ export function parseSigningCert(value: unknown, label = "signingCert"): Release
     format: SIGNING_CERT_FORMAT,
     keyId: obj.keyId,
     issuerRootKeyId: obj.issuerRootKeyId,
-    purpose: "update-feed-signing",
+    purpose: obj.purpose as SigningCertPurpose,
     notBefore,
     notAfter,
     publicKeys,
@@ -374,7 +426,11 @@ export function parseSigningCert(value: unknown, label = "signingCert"): Release
 /** Validates a minnex.key-revocation/1 ledger document. */
 export function parseKeyRevocationList(value: unknown, label = "revocations"): KeyRevocationList {
   const obj = asPlainObject(value, label);
-  assertAllowedKeys(obj, ["format", "issuerRootKeyId", "sequence", "publishedAt", "revokedKeys", "signatures"], label);
+  assertAllowedKeys(
+    obj,
+    ["format", "issuerRootKeyId", "sequence", "publishedAt", "expiresAt", "revokedKeys", "signatures"],
+    label,
+  );
   if (obj.format !== KEY_REVOCATION_FORMAT) {
     throw new Error(`${label}.format must be "${KEY_REVOCATION_FORMAT}".`);
   }
@@ -385,6 +441,13 @@ export function parseKeyRevocationList(value: unknown, label = "revocations"): K
     throw new Error(`${label}.sequence must be an integer >= 1.`);
   }
   const publishedAt = assertIsoDateTime(obj.publishedAt, `${label}.publishedAt`);
+  let expiresAt: string | undefined;
+  if (obj.expiresAt !== undefined) {
+    expiresAt = assertIsoDateTime(obj.expiresAt, `${label}.expiresAt`);
+    if (Date.parse(expiresAt) <= Date.parse(publishedAt)) {
+      throw new Error(`${label}.expiresAt must be later than publishedAt.`);
+    }
+  }
   if (!Array.isArray(obj.revokedKeys)) {
     throw new Error(`${label}.revokedKeys must be an array.`);
   }
@@ -410,6 +473,7 @@ export function parseKeyRevocationList(value: unknown, label = "revocations"): K
     issuerRootKeyId: obj.issuerRootKeyId,
     sequence: obj.sequence,
     publishedAt,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
     revokedKeys,
     signatures,
   };
@@ -672,7 +736,18 @@ export function parseUpdateFeedDocument(value: unknown, label = "updateFeed"): U
   const obj = asPlainObject(value, label);
   assertAllowedKeys(
     obj,
-    ["format", "app", "feedSequence", "publishedAt", "revocationsUrl", "channels", "releases", "signingCert", "signatures"],
+    [
+      "format",
+      "app",
+      "feedSequence",
+      "publishedAt",
+      "expiresAt",
+      "revocationsUrl",
+      "channels",
+      "releases",
+      "signingCert",
+      "signatures",
+    ],
     label,
   );
   if (obj.format !== UPDATE_FEED_FORMAT) {
@@ -685,6 +760,17 @@ export function parseUpdateFeedDocument(value: unknown, label = "updateFeed"): U
     throw new Error(`${label}.feedSequence must be an integer >= 1.`);
   }
   const publishedAt = assertIsoDateTime(obj.publishedAt, `${label}.publishedAt`);
+  let expiresAt: string | undefined;
+  if (obj.expiresAt !== undefined) {
+    expiresAt = assertIsoDateTime(obj.expiresAt, `${label}.expiresAt`);
+    const spanMs = Date.parse(expiresAt) - Date.parse(publishedAt);
+    if (spanMs <= 0) {
+      throw new Error(`${label}.expiresAt must be later than publishedAt.`);
+    }
+    if (spanMs > MAX_FEED_VALIDITY_MS) {
+      throw new Error(`${label} validity window exceeds ${MAX_FEED_VALIDITY_DAYS} days.`);
+    }
+  }
   const revocationsUrl = assertHttpUri(obj.revocationsUrl, `${label}.revocationsUrl`);
   const channelsObj = asPlainObject(obj.channels, `${label}.channels`);
   assertAllowedKeys(channelsObj, ["latest", "beta"], `${label}.channels`);
@@ -707,11 +793,106 @@ export function parseUpdateFeedDocument(value: unknown, label = "updateFeed"): U
     app: obj.app,
     feedSequence: obj.feedSequence,
     publishedAt,
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
     revocationsUrl,
     channels: { latest, ...(beta ? { beta } : {}) },
     releases,
     signingCert,
     signatures,
+  };
+}
+
+function parseTimestampDescriptor(value: unknown, label: string): UpdateTimestampDescriptor {
+  const obj = asPlainObject(value, label);
+  assertAllowedKeys(obj, ["sequence", "sha256", "sizeBytes"], label);
+  if (typeof obj.sequence !== "number" || !Number.isInteger(obj.sequence) || obj.sequence < 1) {
+    throw new Error(`${label}.sequence must be an integer >= 1.`);
+  }
+  if (typeof obj.sha256 !== "string" || !SHA256_RE.test(obj.sha256)) {
+    throw new Error(`${label}.sha256 must be 64 lowercase hex characters.`);
+  }
+  if (typeof obj.sizeBytes !== "number" || !Number.isInteger(obj.sizeBytes) || obj.sizeBytes < 1) {
+    throw new Error(`${label}.sizeBytes must be an integer >= 1.`);
+  }
+  return { sequence: obj.sequence, sha256: obj.sha256, sizeBytes: obj.sizeBytes };
+}
+
+/** Validates a signed TUF-style minnex.update-timestamp/1 document (timestamp.json). */
+export function parseUpdateTimestampDocument(value: unknown, label = "updateTimestamp"): UpdateTimestampDocument {
+  const obj = asPlainObject(value, label);
+  assertAllowedKeys(
+    obj,
+    [
+      "format",
+      "app",
+      "timestampSequence",
+      "publishedAt",
+      "expiresAt",
+      "feed",
+      "revocations",
+      "signingCert",
+      "signatures",
+    ],
+    label,
+  );
+  if (obj.format !== UPDATE_TIMESTAMP_FORMAT) {
+    throw new Error(`${label}.format must be "${UPDATE_TIMESTAMP_FORMAT}".`);
+  }
+  if (typeof obj.app !== "string" || !APP_ID_RE.test(obj.app)) {
+    throw new Error(`${label}.app must be lowercase letters and digits.`);
+  }
+  if (typeof obj.timestampSequence !== "number" || !Number.isInteger(obj.timestampSequence) || obj.timestampSequence < 1) {
+    throw new Error(`${label}.timestampSequence must be an integer >= 1.`);
+  }
+  const publishedAt = assertIsoDateTime(obj.publishedAt, `${label}.publishedAt`);
+  const expiresAt = assertIsoDateTime(obj.expiresAt, `${label}.expiresAt`);
+  const spanMs = Date.parse(expiresAt) - Date.parse(publishedAt);
+  if (spanMs <= 0) {
+    throw new Error(`${label}.expiresAt must be later than publishedAt.`);
+  }
+  if (spanMs > MAX_TIMESTAMP_VALIDITY_MS) {
+    throw new Error(`${label} validity window exceeds ${MAX_TIMESTAMP_VALIDITY_DAYS} days.`);
+  }
+  const feed = parseTimestampDescriptor(obj.feed, `${label}.feed`);
+  const revocations = parseTimestampDescriptor(obj.revocations, `${label}.revocations`);
+  const signingCert = parseSigningCert(obj.signingCert, `${label}.signingCert`);
+  const signatures = parseHybridSignatures(obj.signatures, `${label}.signatures`);
+  return {
+    format: UPDATE_TIMESTAMP_FORMAT,
+    app: obj.app,
+    timestampSequence: obj.timestampSequence,
+    publishedAt,
+    expiresAt,
+    feed,
+    revocations,
+    signingCert,
+    signatures,
+  };
+}
+
+/** Validates a baked-in runtime update policy document (minnex.update-policy/1). */
+export function parseUpdatePolicy(value: unknown, label = "updatePolicy"): UpdatePolicyDocument {
+  const obj = asPlainObject(value, label);
+  assertAllowedKeys(obj, ["format", "app", "stage", "feedUrl", "revocationsUrl", "timestampUrl"], label);
+  if (obj.format !== UPDATE_POLICY_FORMAT) {
+    throw new Error(`${label}.format must be "${UPDATE_POLICY_FORMAT}".`);
+  }
+  if (typeof obj.app !== "string" || !APP_ID_RE.test(obj.app)) {
+    throw new Error(`${label}.app must be lowercase letters and digits.`);
+  }
+  if (obj.stage !== 0 && obj.stage !== 1) {
+    throw new Error(`${label}.stage must be 0 or 1.`);
+  }
+  const feedUrl = assertHttpUri(obj.feedUrl, `${label}.feedUrl`);
+  const revocationsUrl = assertHttpUri(obj.revocationsUrl, `${label}.revocationsUrl`);
+  const timestampUrl = assertHttpUri(obj.timestampUrl, `${label}.timestampUrl`);
+  return {
+    format: UPDATE_POLICY_FORMAT,
+    app: obj.app,
+    stage: obj.stage,
+    feedUrl,
+    revocationsUrl,
+    timestampUrl,
   };
 }
 
@@ -724,7 +905,13 @@ export function defaultUpdateSettingsV2(version: string): UpdateSettingsV2 {
     channel,
     lastCheckedAt: null,
     lastFeedSequence: 0,
+    lastFeedSha256: null,
     lastRevocationSequence: 0,
+    lastRevocationSha256: null,
+    lastTimestampSequence: 0,
+    lastTimestampSha256: null,
+    cachedRevokedKeyIds: [],
+    cachedRevocationsVerifiedAt: null,
     initialCheckSent: false,
     rolledBackVersions: {},
     pausedSurfaces: [],
@@ -732,7 +919,7 @@ export function defaultUpdateSettingsV2(version: string): UpdateSettingsV2 {
 }
 
 /**
- * Parses a minnex.updates/2 JSON object and cleanly migrates minnex.updates/1 objects
+ * Parses a minnex.updates/2 JSON object and cleanly migrates minnex.updates/1 (and earlier v2) objects
  * while preserving user preferences (`enabled` and `channel`).
  */
 export function parseUpdateSettingsV2(value: unknown, fallbackVersion: string): UpdateSettingsV2 {
@@ -756,10 +943,33 @@ export function parseUpdateSettingsV2(value: unknown, fallbackVersion: string): 
     typeof obj.lastFeedSequence === "number" && Number.isInteger(obj.lastFeedSequence) && obj.lastFeedSequence >= 0
       ? obj.lastFeedSequence
       : 0;
+  const lastFeedSha256 = typeof obj.lastFeedSha256 === "string" && SHA256_RE.test(obj.lastFeedSha256) ? obj.lastFeedSha256 : null;
   const lastRevocationSequence =
     typeof obj.lastRevocationSequence === "number" && Number.isInteger(obj.lastRevocationSequence) && obj.lastRevocationSequence >= 0
       ? obj.lastRevocationSequence
       : 0;
+  const lastRevocationSha256 =
+    typeof obj.lastRevocationSha256 === "string" && SHA256_RE.test(obj.lastRevocationSha256) ? obj.lastRevocationSha256 : null;
+  const lastTimestampSequence =
+    typeof obj.lastTimestampSequence === "number" && Number.isInteger(obj.lastTimestampSequence) && obj.lastTimestampSequence >= 0
+      ? obj.lastTimestampSequence
+      : 0;
+  const lastTimestampSha256 =
+    typeof obj.lastTimestampSha256 === "string" && SHA256_RE.test(obj.lastTimestampSha256) ? obj.lastTimestampSha256 : null;
+  const cachedRevokedKeyIds: string[] = [];
+  if (Array.isArray(obj.cachedRevokedKeyIds)) {
+    const seen = new Set<string>();
+    for (const item of obj.cachedRevokedKeyIds) {
+      if (typeof item === "string" && item.trim() !== "" && !seen.has(item)) {
+        seen.add(item);
+        cachedRevokedKeyIds.push(item);
+      }
+    }
+  }
+  const cachedRevocationsVerifiedAt =
+    typeof obj.cachedRevocationsVerifiedAt === "string" && Number.isFinite(Date.parse(obj.cachedRevocationsVerifiedAt))
+      ? obj.cachedRevocationsVerifiedAt
+      : null;
   const initialCheckSent = typeof obj.initialCheckSent === "boolean" ? obj.initialCheckSent : false;
 
   const rolledBackVersions: Record<string, RolledBackVersionRecord> = {};
@@ -798,7 +1008,13 @@ export function parseUpdateSettingsV2(value: unknown, fallbackVersion: string): 
     channel,
     lastCheckedAt,
     lastFeedSequence,
+    lastFeedSha256,
     lastRevocationSequence,
+    lastRevocationSha256,
+    lastTimestampSequence,
+    lastTimestampSha256,
+    cachedRevokedKeyIds,
+    cachedRevocationsVerifiedAt,
     initialCheckSent,
     rolledBackVersions,
     pausedSurfaces,

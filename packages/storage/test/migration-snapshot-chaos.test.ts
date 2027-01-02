@@ -199,7 +199,7 @@ async function assertNoTornJsonArtifacts(paths: { data: string; state: string })
     return;
   }
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith(".staging-")) continue;
+    if (!entry.isDirectory() || entry.name.startsWith(".staging-") || entry.name === ".tx-restore") continue;
     const mFile = snapshotManifestPath(path.join(backupsDir, entry.name));
     await expect(readSnapshotManifest(mFile)).resolves.toBeDefined();
   }
@@ -208,20 +208,7 @@ async function assertNoTornJsonArtifacts(paths: { data: string; state: string })
 async function assertNoLeftoverStagingOrRestoring(dataDir: string): Promise<void> {
   const backupsDir = migrationBackupsDir(dataDir);
   const backupEntries = await fs.readdir(backupsDir, { withFileTypes: true }).catch(() => []);
-  expect(backupEntries.filter((e) => e.name.startsWith(".staging-"))).toEqual([]);
-
-  const foundRestoring: string[] = [];
-  async function walk(dir: string): Promise<void> {
-    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (dir === dataDir && entry.name === ".backups") continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) await walk(full);
-      else if (entry.name.endsWith(".restoring")) foundRestoring.push(full);
-    }
-  }
-  await walk(dataDir);
-  expect(foundRestoring).toEqual([]);
+  expect(backupEntries.filter((e) => e.name.startsWith(".staging-") || e.name === ".tx-restore")).toEqual([]);
 }
 
 function makeSeededPrng(seed: number): () => number {
@@ -426,7 +413,7 @@ describe("Chaos Suite A: ENOSPC & EIO across all 6 write phases", () => {
         let rollbackFaultFired = false;
         const faultOps: Partial<MigrationFsOps> = {
           open: async (filePath, flags, mode) => {
-            if (filePath.endsWith(".restoring") && (flags === "w" || flags === "wx") && !rollbackFaultFired) {
+            if (filePath.includes(".tx-restore") && (flags === "w" || flags === "wx") && !rollbackFaultFired) {
               rollbackFaultFired = true;
               throw makeErrnoError(faultCode, "injected during rollback copy");
             }
@@ -575,9 +562,9 @@ describe("Chaos Suite A: ENOSPC & EIO across all 6 write phases", () => {
 });
 
 // ============================================================================
-// CHAOS SUITE C — All 11 Failpoints + Real SIGKILL + 1,000-Iteration Crash & Double-Crash Fuzzer
+// CHAOS SUITE C — Separate Real OS SIGKILL Child-Process Suite & 1,000-Iteration In-Process Failpoint Fuzzer
 // ============================================================================
-describe("Chaos Suite C: 11 failpoints, real SIGKILL, and 1,000-iteration crash/double-crash fuzzer", () => {
+describe("Chaos Suite C: 11 failpoints, real OS SIGKILL child-process crashes, and 1,000-iteration failpoint-exception fuzzer", () => {
   it("recovers deterministically across all 11 failpoint barriers including double-crash mid-rollback", async () => {
     expect(FAILPOINT_BARRIERS).toHaveLength(11);
 
@@ -642,7 +629,7 @@ describe("Chaos Suite C: 11 failpoints, real SIGKILL, and 1,000-iteration crash/
     }
   }, 120_000);
 
-  it("recovers from real OS SIGKILL crashes including double-SIGKILL mid-rollback", async () => {
+  it("recovers from real OS SIGKILL child-process crashes including double-SIGKILL mid-rollback (separate from failpoint-exception fuzzer)", async () => {
     // Ensure compiled dist/index.js exists for standalone child node processes.
     expect(fsSync.existsSync(DIST_INDEX)).toBe(true);
 
@@ -727,16 +714,22 @@ if (mode === "migrate") {
       "FP_BEFORE_COMMIT_CLEANUP",
     ];
 
+    let realSigkillProcessKills = 0;
+    let realSigkillDoubleKillCases = 0;
+
     for (const barrier of sigkillBarriers) {
       const base = path.join(root, `sigkill-${barrier}`);
       const fx = await seedFixture(base);
       const exit = await runKilledChild(["migrate", base, barrier]);
       expect(exit.signal === "SIGKILL" || exit.code !== 0).toBe(true);
+      realSigkillProcessKills += 1;
 
       // For migrating/verifying, ALSO test a REAL second SIGKILL mid-rollback before clean recovery!
       if (barrier === "FP_DURING_MIGRATION" || barrier === "FP_BEFORE_VERIFY") {
         const secondKill = await runKilledChild(["recover", base, "FP_DURING_ROLLBACK_COPY"]);
         expect(secondKill.signal === "SIGKILL" || secondKill.code !== 0).toBe(true);
+        realSigkillProcessKills += 1;
+        realSigkillDoubleKillCases += 1;
       }
 
       const recovered = await recoverPendingMigrationOnBoot({
@@ -763,10 +756,15 @@ if (mode === "migrate") {
         expect(await computeFileSha256(fx.dbPath)).toBe(fx.preDigests["study.sqlite"]);
       }
     }
+
+    expect(realSigkillProcessKills).toBe(7);
+    expect(realSigkillDoubleKillCases).toBe(2);
   }, 120_000);
 
-  it("passes 1,000-iteration randomized crash & double-crash fuzzer with 100% convergence (0 corruption)", async () => {
-    const TOTAL_ITERATIONS = 1_000;
+  it("passes 1,000-iteration in-process failpoint-exception crash & double-crash fuzzer (60 hardware fsync + 940 counted-durability-hook; distinct from SIGKILL suite)", async () => {
+    const TOTAL_FAILPOINT_ITERATIONS = 1_000;
+    const HARDWARE_FSYNC_ITERATIONS = 60;
+    const TOTAL_ITERATIONS = TOTAL_FAILPOINT_ITERATIONS;
     const CONCURRENCY = process.platform === "win32" ? 4 : 16;
     const rand = makeSeededPrng(0x2027_0101);
     const primaryBarriers: FailpointBarrier[] = [
@@ -839,7 +837,9 @@ if (mode === "migrate") {
 
     let convergedOld = 0;
     let convergedNew = 0;
-    let doubleCrashCount = 0;
+    let failpointExceptionDoubleCrashCount = 0;
+    let hardwareFsyncIterations = 0;
+    let countedDurabilityHookIterations = 0;
     let cowIterations = 0;
     let streamingIterations = 0;
     let durabilitySyncCalls = 0;
@@ -912,7 +912,9 @@ if (mode === "migrate") {
         if (plan.useCow) cowIterations += 1;
         else streamingIterations += 1;
 
-        const fsOps = plan.index < 60 ? undefined : countedFastFsOps;
+        const fsOps = plan.index < HARDWARE_FSYNC_ITERATIONS ? undefined : countedFastFsOps;
+        if (plan.index < HARDWARE_FSYNC_ITERATIONS) hardwareFsyncIterations += 1;
+        else countedDurabilityHookIterations += 1;
 
         // Crash 1: during guarded migration.
         await runGuardedMigration({
@@ -938,7 +940,7 @@ if (mode === "migrate") {
 
         // Crash 2 (double-crash mid-rollback!) on >= 200 runs:
         if (plan.shouldDoubleCrash) {
-          doubleCrashCount += 1;
+          failpointExceptionDoubleCrashCount += 1;
           await recoverPendingMigrationOnBoot({
             app: "study",
             paths: iterPaths,
@@ -1015,11 +1017,13 @@ if (mode === "migrate") {
 
     await Promise.all(Array.from({ length: CONCURRENCY }, (_, idx) => runSlotWorker(idx)));
 
-    expect(convergedOld + convergedNew).toBe(TOTAL_ITERATIONS);
-    expect(doubleCrashCount).toBeGreaterThanOrEqual(200);
+    expect(convergedOld + convergedNew).toBe(TOTAL_FAILPOINT_ITERATIONS);
+    expect(hardwareFsyncIterations).toBe(HARDWARE_FSYNC_ITERATIONS);
+    expect(countedDurabilityHookIterations).toBe(TOTAL_FAILPOINT_ITERATIONS - HARDWARE_FSYNC_ITERATIONS);
+    expect(failpointExceptionDoubleCrashCount).toBeGreaterThanOrEqual(200);
     expect(convergedOld).toBeGreaterThan(0);
     expect(convergedNew).toBeGreaterThan(0);
-    expect(cowIterations + streamingIterations).toBe(TOTAL_ITERATIONS);
+    expect(cowIterations + streamingIterations).toBe(TOTAL_FAILPOINT_ITERATIONS);
     expect(durabilitySyncCalls).toBeGreaterThan(5_000);
     expect(dirSyncCalls).toBeGreaterThan(5_000);
   }, 180_000);

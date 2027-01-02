@@ -1,0 +1,209 @@
+{
+  "version": "2027-01-02-update-audit-v1",
+  "vectors": [
+    {
+      "id": "manual_with_migration",
+      "installedVersion": "0.9.7",
+      "channel": "latest",
+      "target": "win-x64",
+      "installKind": "nsis",
+      "capabilities": { "networkGatewayEnabled": false, "onlineEnabled": true, "nodePairedOrListening": false },
+      "rolledBackVersions": {},
+      "feed": {
+        "latestVersion": "0.9.8",
+        "releases": [
+          {
+            "version": "0.9.8",
+            "channel": "latest",
+            "category": "manual",
+            "platforms": ["all"],
+            "summary": "Installer layout upgrade with library schema v2 migration.",
+            "manualInstallBelowVersion": "0.9.8",
+            "manualReason": "Please download the updated installer for the new runtime layout.",
+            "migration": {
+              "fromSchemaVersions": { "library.db": 1 },
+              "toSchemaVersions": { "library.db": 2 },
+              "estimatedDurationSeconds": 15,
+              "description": "Upgrades library index tables to schema v2.",
+              "downgradeSupported": false
+            },
+            "wireProtocolVersion": 2
+          }
+        ]
+      },
+      "expected": {
+        "action": "update_available",
+        "effectiveCategory": "manual",
+        "requiresMigrationSnapshot": true,
+        "autoInstallOnAppQuit": false,
+        "pauseSurfaces": []
+      }
+    },
+    {
+      "id": "platform_specific_manual_boundary_on_linux",
+      "installedVersion": "0.9.7",
+      "channel": "latest",
+      "target": "linux-x64",
+      "installKind": "appimage",
+      "capabilities": { "networkGatewayEnabled": false, "onlineEnabled": true, "nodePairedOrListening": false },
+      "rolledBackVersions": {},
+      "feed": {
+        "latestVersion": "0.9.9",
+        "releases": [
+          {
+            "version": "0.9.8",
+            "channel": "latest",
+            "category": "manual",
+            "platforms": ["win-x64"],
+            "summary": "Windows NSIS per-user folder migration.",
+            "manualInstallBelowVersion": "0.9.8",
+            "manualReason": "Windows installer migration required below 0.9.8.",
+            "wireProtocolVersion": 2
+          },
+          {
+            "version": "0.9.9",
+            "channel": "latest",
+            "category": "recommended",
+            "platforms": ["all"],
+            "summary": "Cross-platform search and reader improvements.",
+            "wireProtocolVersion": 2
+          }
+        ]
+      },
+      "expected": {
+        "action": "update_available",
+        "effectiveCategory": "recommended",
+        "requiresMigrationSnapshot": false,
+        "autoInstallOnAppQuit": true,
+        "applicableVersions": ["0.9.9"],
+        "pauseSurfaces": []
+      }
+    },
+    {
+      "id": "platform_specific_manual_boundary_on_windows",
+      "installedVersion": "0.9.7",
+      "channel": "latest",
+      "target": "win-x64",
+      "installKind": "nsis",
+      "capabilities": { "networkGatewayEnabled": false, "onlineEnabled": true, "nodePairedOrListening": false },
+      "rolledBackVersions": {},
+      "feed": {
+        "latestVersion": "0.9.9",
+        "releases": [
+          {
+            "version": "0.9.8",
+            "channel": "latest",
+            "category": "manual",
+            "platforms": ["win-x64"],
+            "summary": "Windows NSIS per-user folder migration.",
+            "manualInstallBelowVersion": "0.9.8",
+            "manualReason": "Windows installer migration required below 0.9.8.",
+            "wireProtocolVersion": 2
+          },
+          {
+            "version": "0.9.9",
+            "channel": "latest",
+            "category": "recommended",
+            "platforms": ["all"],
+            "summary": "Cross-platform search and reader improvements.",
+            "wireProtocolVersion": 2
+          }
+        ]
+      },
+      "expected": {
+        "action": "update_available",
+        "effectiveCategory": "manual",
+        "requiresMigrationSnapshot": false,
+        "autoInstallOnAppQuit": false,
+        "applicableVersions": ["0.9.8", "0.9.9"],
+        "pauseSurfaces": []
+      }
+    },
+    {
+      "id": "beta_migration_between_two_stables_on_latest_channel",
+      "installedVersion": "0.9.7",
+      "channel": "latest",
+      "target": "osx-arm64",
+      "installKind": "mac-zip",
+      "capabilities": { "networkGatewayEnabled": false, "onlineEnabled": true, "nodePairedOrListening": false },
+      "rolledBackVersions": {},
+      "feed": {
+        "latestVersion": "0.9.8",
+        "betaVersion": "0.9.8-beta.1",
+        "releases": [
+          {
+            "version": "0.9.8-beta.1",
+            "channel": "beta",
+            "category": "migration",
+            "platforms": ["all"],
+            "summary": "Experimental beta index schema trial.",
+            "migration": {
+              "fromSchemaVersions": { "study.db": 1 },
+              "toSchemaVersions": { "study.db": 2 },
+              "estimatedDurationSeconds": 10,
+              "description": "Experimental beta table split.",
+              "downgradeSupported": false
+            },
+            "wireProtocolVersion": 2
+          },
+          {
+            "version": "0.9.8",
+            "channel": "latest",
+            "category": "recommended",
+            "platforms": ["all"],
+            "summary": "Stable release keeping schema v1.",
+            "wireProtocolVersion": 2
+          }
+        ]
+      },
+      "expected": {
+        "action": "update_available",
+        "effectiveCategory": "recommended",
+        "requiresMigrationSnapshot": false,
+        "autoInstallOnAppQuit": true,
+        "applicableVersions": ["0.9.8"],
+        "pauseSurfaces": []
+      }
+    },
+    {
+      "id": "security_pause_survives_rolled_back_suppression",
+      "installedVersion": "0.9.7",
+      "channel": "latest",
+      "target": "linux-x64",
+      "installKind": "standalone-tarball",
+      "capabilities": { "networkGatewayEnabled": true, "onlineEnabled": true, "nodePairedOrListening": true },
+      "rolledBackVersions": {
+        "0.9.8": {
+          "fromVersion": "0.9.7",
+          "rolledBackAt": "2027-01-02T00:00:00.000Z",
+          "reason": "Simulated post-update health check failure."
+        }
+      },
+      "feed": {
+        "latestVersion": "0.9.8",
+        "releases": [
+          {
+            "version": "0.9.8",
+            "channel": "latest",
+            "category": "security",
+            "platforms": ["all"],
+            "summary": "Critical pairing transport hardening.",
+            "security": {
+              "scope": "node",
+              "advisoryId": "MINNEX-SA-2027-001",
+              "pauseSurfaceUntilUpdated": true
+            },
+            "wireProtocolVersion": 2
+          }
+        ]
+      },
+      "expected": {
+        "action": "suppressed_rolled_back",
+        "pauseSurfaces": ["node"],
+        "pausePeerListenerUntilUpdated": true,
+        "advisoryId": "MINNEX-SA-2027-001",
+        "securityRequiredVersion": "0.9.8"
+      }
+    }
+  ]
+}

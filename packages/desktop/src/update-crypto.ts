@@ -1,20 +1,27 @@
 import crypto, { createPrivateKey, createPublicKey, generateKeyPairSync, type KeyObject } from "node:crypto";
 import { COMPILED_COLD_ROOT_KEYS, findColdRootAnchor, type ColdRootTrustAnchor } from "./update-keys.js";
 import {
+  CLOCK_SKEW_TOLERANCE_MS,
   KEY_REVOCATION_FORMAT,
+  MAX_TIMESTAMP_VALIDITY_DAYS,
   SIGNING_CERT_FORMAT,
   UPDATE_FEED_FORMAT,
+  UPDATE_TIMESTAMP_FORMAT,
   parseKeyRevocationList,
   parseSigningCert,
   parseUpdateFeedDocument,
+  parseUpdateTimestampDocument,
   type HybridPublicKeys,
   type HybridSignatures,
   type KeyRevocationList,
   type KeyRevocationListUnsigned,
   type ReleaseSigningCert,
   type ReleaseSigningCertUnsigned,
+  type SigningCertPurpose,
   type UpdateFeedDocument,
   type UpdateFeedDocumentUnsigned,
+  type UpdateTimestampDocument,
+  type UpdateTimestampDocumentUnsigned,
 } from "./update-schemas.js";
 
 /**
@@ -31,6 +38,14 @@ export const MLDSA65_SPKI_DER_BYTES = 1974;
 export const DOMAIN_SIGNING_CERT = SIGNING_CERT_FORMAT;
 export const DOMAIN_KEY_REVOCATION = KEY_REVOCATION_FORMAT;
 export const DOMAIN_UPDATE_FEED = UPDATE_FEED_FORMAT;
+export const DOMAIN_UPDATE_TIMESTAMP = UPDATE_TIMESTAMP_FORMAT;
+
+const MAX_TIMESTAMP_VALIDITY_MS = MAX_TIMESTAMP_VALIDITY_DAYS * 24 * 60 * 60 * 1000;
+
+function resolveTimeMs(value: Date | string | undefined, fallback: () => number): number {
+  if (value === undefined) return fallback();
+  return typeof value === "string" ? Date.parse(value) : value.getTime();
+}
 
 export interface HybridPrivateKeys {
   ed25519PrivatePkcs8Der: Buffer;
@@ -299,13 +314,19 @@ export function signReleaseCertificate(
 
 export interface VerifyCertOptions {
   trustAnchors?: readonly ColdRootTrustAnchor[];
-  /** Time against which certificate validity [notBefore, notAfter] is checked (e.g. feed.publishedAt). */
+  /** Trusted wall-clock current time. Defaults to new Date(). */
+  now?: Date | string;
+  /** Clock-skew tolerance in ms for notBefore checks. Defaults to CLOCK_SKEW_TOLERANCE_MS (5 minutes). */
+  clockSkewToleranceMs?: number;
+  /** Optional document publication time ALSO validated against root and cert [notBefore, notAfter] (e.g. feed.publishedAt). */
   referenceTime?: Date | string;
-  /** Set of revoked key IDs (both root and release key IDs are checked). */
+  /** Allowed signing certificate purposes. Defaults to ["update-feed-signing"]. */
+  allowedPurposes?: readonly SigningCertPurpose[];
+  /** Set of revoked key IDs (both root and release/timestamp key IDs are checked). */
   revokedKeyIds?: ReadonlySet<string>;
 }
 
-/** Verifies a minnex.signing-cert/1 release certificate against Cold Root trust anchors. */
+/** Verifies a minnex.signing-cert/1 certificate against Cold Root trust anchors and wall-clock time. */
 export function verifyReleaseCertificate(
   cert: unknown,
   options: VerifyCertOptions = {},
@@ -317,11 +338,20 @@ export function verifyReleaseCertificate(
     return { ok: false, code: "invalid_cert_schema", reason: error instanceof Error ? error.message : String(error) };
   }
 
+  const allowedPurposes = options.allowedPurposes ?? (["update-feed-signing"] as const);
+  if (!allowedPurposes.includes(parsed.purpose)) {
+    return {
+      ok: false,
+      code: "cert_wrong_purpose",
+      reason: `Signing certificate "${parsed.keyId}" has purpose "${parsed.purpose}", expected one of: ${allowedPurposes.join(", ")}.`,
+    };
+  }
+
   if (options.revokedKeyIds?.has(parsed.issuerRootKeyId)) {
     return { ok: false, code: "root_key_revoked", reason: `Issuer root key "${parsed.issuerRootKeyId}" is revoked.` };
   }
   if (options.revokedKeyIds?.has(parsed.keyId)) {
-    return { ok: false, code: "release_key_revoked", reason: `Release signing key "${parsed.keyId}" is revoked.` };
+    return { ok: false, code: "release_key_revoked", reason: `Signing key "${parsed.keyId}" is revoked.` };
   }
 
   const rootLookup = findColdRootAnchor(parsed.issuerRootKeyId, options.trustAnchors ?? COMPILED_COLD_ROOT_KEYS);
@@ -330,15 +360,36 @@ export function verifyReleaseCertificate(
   }
   const root = rootLookup.anchor;
 
+  const nowMs = resolveTimeMs(options.now, () => Date.now());
+  if (!Number.isFinite(nowMs)) {
+    return { ok: false, code: "invalid_reference_time", reason: "Current wall-clock time is not valid." };
+  }
+  const skewMs = options.clockSkewToleranceMs ?? CLOCK_SKEW_TOLERANCE_MS;
+  const rootNotBefore = Date.parse(root.notBefore);
+  const rootNotAfter = Date.parse(root.notAfter);
+  const certNotBefore = Date.parse(parsed.notBefore);
+  const certNotAfter = Date.parse(parsed.notAfter);
+
+  if (nowMs + skewMs < rootNotBefore || nowMs > rootNotAfter) {
+    return { ok: false, code: "root_key_expired", reason: `Root key "${root.keyId}" is outside its validity window at current time.` };
+  }
+  if (nowMs + skewMs < certNotBefore || nowMs > certNotAfter) {
+    return {
+      ok: false,
+      code: "cert_outside_validity_window",
+      reason: `Signing certificate "${parsed.keyId}" is outside its validity window [${parsed.notBefore}, ${parsed.notAfter}] at current time.`,
+    };
+  }
+
   if (options.referenceTime !== undefined) {
-    const refMs = typeof options.referenceTime === "string" ? Date.parse(options.referenceTime) : options.referenceTime.getTime();
+    const refMs = resolveTimeMs(options.referenceTime, () => Date.now());
     if (!Number.isFinite(refMs)) {
       return { ok: false, code: "invalid_reference_time", reason: "Reference time is not valid." };
     }
-    if (refMs < Date.parse(root.notBefore) || refMs > Date.parse(root.notAfter)) {
+    if (refMs < rootNotBefore || refMs > rootNotAfter) {
       return { ok: false, code: "root_key_expired", reason: `Root key "${root.keyId}" is outside its validity window.` };
     }
-    if (refMs < Date.parse(parsed.notBefore) || refMs > Date.parse(parsed.notAfter)) {
+    if (refMs < certNotBefore || refMs > certNotAfter) {
       return {
         ok: false,
         code: "cert_outside_validity_window",
@@ -376,9 +427,13 @@ export interface VerifyRevocationOptions {
   minSequence?: number;
   /** Reject any revocation ledger with sequence <= strictlyGreaterThanSequence. */
   strictlyGreaterThanSequence?: number;
+  /** Trusted wall-clock current time. Defaults to new Date(). */
+  now?: Date | string;
+  /** Clock-skew tolerance in ms for publishedAt / notBefore checks. Defaults to CLOCK_SKEW_TOLERANCE_MS (5 minutes). */
+  clockSkewToleranceMs?: number;
 }
 
-/** Verifies a minnex.key-revocation/1 ledger against Cold Root trust anchors with monotonic sequence enforcement. */
+/** Verifies a minnex.key-revocation/1 ledger against Cold Root trust anchors with monotonic sequence & wall-clock checks. */
 export function verifyRevocationList(
   doc: unknown,
   options: VerifyRevocationOptions = {},
@@ -405,11 +460,45 @@ export function verifyRevocationList(
     };
   }
 
+  const nowMs = resolveTimeMs(options.now, () => Date.now());
+  if (!Number.isFinite(nowMs)) {
+    return { ok: false, code: "invalid_reference_time", reason: "Current wall-clock time is not valid." };
+  }
+  const skewMs = options.clockSkewToleranceMs ?? CLOCK_SKEW_TOLERANCE_MS;
+  const publishedMs = Date.parse(parsed.publishedAt);
+  if (publishedMs > nowMs + skewMs) {
+    return {
+      ok: false,
+      code: "revocation_published_in_future",
+      reason: `Revocation list publishedAt (${parsed.publishedAt}) is in the future relative to current time.`,
+    };
+  }
+  if (parsed.expiresAt !== undefined && nowMs > Date.parse(parsed.expiresAt)) {
+    return {
+      ok: false,
+      code: "revocation_expired",
+      reason: `Revocation list expired at ${parsed.expiresAt}.`,
+    };
+  }
+
   const rootLookup = findColdRootAnchor(parsed.issuerRootKeyId, options.trustAnchors ?? COMPILED_COLD_ROOT_KEYS);
   if (!rootLookup.ok) {
     return rootLookup;
   }
   const root = rootLookup.anchor;
+
+  const rootNotBefore = Date.parse(root.notBefore);
+  const rootNotAfter = Date.parse(root.notAfter);
+  if (nowMs + skewMs < rootNotBefore || nowMs > rootNotAfter) {
+    return { ok: false, code: "root_key_expired", reason: `Root key "${root.keyId}" is outside its validity window.` };
+  }
+  if (publishedMs < rootNotBefore || publishedMs > rootNotAfter) {
+    return {
+      ok: false,
+      code: "root_key_expired",
+      reason: `Revocation list publishedAt (${parsed.publishedAt}) is outside root key "${root.keyId}" validity window [${root.notBefore}, ${root.notAfter}].`,
+    };
+  }
 
   const sigCheck = verifyHybridDocument(DOMAIN_KEY_REVOCATION, parsed as unknown as Record<string, unknown>, {
     ed25519SpkiBase64: root.ed25519SpkiBase64,
@@ -419,6 +508,146 @@ export function verifyRevocationList(
     return { ok: false, code: `revocation_${sigCheck.code}`, reason: `Revocation list verification failed: ${sigCheck.reason}` };
   }
   return { ok: true, value: parsed };
+}
+
+/** Signs a minnex.update-timestamp/1 document with delegated timestamp or release signing keys. */
+export function signUpdateTimestamp(
+  unsignedTimestamp: UpdateTimestampDocumentUnsigned,
+  signingPrivateKeys: HybridPrivateKeys,
+): UpdateTimestampDocument {
+  const signatures = signHybridDocument(
+    DOMAIN_UPDATE_TIMESTAMP,
+    unsignedTimestamp as unknown as Record<string, unknown>,
+    signingPrivateKeys,
+  );
+  return parseUpdateTimestampDocument({ ...unsignedTimestamp, signatures });
+}
+
+export interface VerifyTimestampOptions {
+  /** Expected app id (e.g. "photos", "study", "node"). Fails closed on mismatch. */
+  expectedApp?: string;
+  trustAnchors?: readonly ColdRootTrustAnchor[];
+  /** Optional raw or pre-parsed minnex.key-revocation/1 document verified against trustAnchors. */
+  revocations?: unknown;
+  /** Additional already-known revoked key IDs (e.g. cached from prior verified revocation checks). */
+  cachedRevokedKeyIds?: ReadonlySet<string>;
+  /** Anti-rollback floor for timestampSequence. */
+  minTimestampSequence?: number;
+  /** Anti-rollback floor for revocations.sequence when revocations is provided. */
+  minRevocationSequence?: number;
+  /** Trusted wall-clock current time. Defaults to new Date(). */
+  now?: Date | string;
+  /** Clock-skew tolerance in ms for publishedAt / notBefore checks. Defaults to CLOCK_SKEW_TOLERANCE_MS (5 minutes). */
+  clockSkewToleranceMs?: number;
+}
+
+/**
+ * Verifies a short-lived TUF-style minnex.update-timestamp/1 document end-to-end:
+ * 1. Validates strict wire schema, app parity, and monotonic timestampSequence.
+ * 2. Enforces wall-clock freshness: publishedAt <= now + 5m, now <= expiresAt, and 0 < expiresAt - publishedAt <= 14d.
+ * 3. Verifies signingCert against Cold Root trust anchors for purpose in ["update-timestamp-signing", "update-feed-signing"],
+ *    checking root & cert validity windows against BOTH trusted wall-clock `now` AND `publishedAt`, plus revoked keys.
+ * 4. Verifies BOTH Ed25519 AND ML-DSA-65 signatures over DOMAIN_UPDATE_TIMESTAMP.
+ */
+export function verifyUpdateTimestamp(
+  doc: unknown,
+  options: VerifyTimestampOptions = {},
+): VerifyResult<UpdateTimestampDocument> {
+  let timestamp: UpdateTimestampDocument;
+  try {
+    timestamp = parseUpdateTimestampDocument(doc);
+  } catch (error) {
+    return { ok: false, code: "invalid_timestamp_schema", reason: error instanceof Error ? error.message : String(error) };
+  }
+
+  if (options.expectedApp !== undefined && timestamp.app !== options.expectedApp) {
+    return {
+      ok: false,
+      code: "timestamp_app_mismatch",
+      reason: `Timestamp app "${timestamp.app}" does not match expected app "${options.expectedApp}".`,
+    };
+  }
+
+  if (options.minTimestampSequence !== undefined && timestamp.timestampSequence < options.minTimestampSequence) {
+    return {
+      ok: false,
+      code: "timestamp_sequence_rollback",
+      reason: `Timestamp sequence ${timestamp.timestampSequence} is lower than minimum monotonic sequence ${options.minTimestampSequence}.`,
+    };
+  }
+
+  const nowMs = resolveTimeMs(options.now, () => Date.now());
+  if (!Number.isFinite(nowMs)) {
+    return { ok: false, code: "invalid_reference_time", reason: "Current wall-clock time is not valid." };
+  }
+  const skewMs = options.clockSkewToleranceMs ?? CLOCK_SKEW_TOLERANCE_MS;
+  const publishedMs = Date.parse(timestamp.publishedAt);
+  const expiresMs = Date.parse(timestamp.expiresAt);
+  if (publishedMs > nowMs + skewMs) {
+    return {
+      ok: false,
+      code: "timestamp_published_in_future",
+      reason: `Timestamp publishedAt (${timestamp.publishedAt}) is in the future relative to current time.`,
+    };
+  }
+  if (nowMs > expiresMs) {
+    return {
+      ok: false,
+      code: "timestamp_expired",
+      reason: `Timestamp expired at ${timestamp.expiresAt}.`,
+    };
+  }
+  const validitySpanMs = expiresMs - publishedMs;
+  if (validitySpanMs <= 0 || validitySpanMs > MAX_TIMESTAMP_VALIDITY_MS) {
+    return {
+      ok: false,
+      code: "timestamp_validity_window_invalid",
+      reason: `Timestamp validity window must be > 0 and <= ${MAX_TIMESTAMP_VALIDITY_DAYS} days.`,
+    };
+  }
+
+  const revokedKeyIds = new Set<string>(options.cachedRevokedKeyIds ?? []);
+  if (options.revocations !== undefined && options.revocations !== null) {
+    const revResult = verifyRevocationList(options.revocations, {
+      trustAnchors: options.trustAnchors,
+      minSequence: options.minRevocationSequence,
+      now: options.now,
+      clockSkewToleranceMs: options.clockSkewToleranceMs,
+    });
+    if (!revResult.ok) {
+      return revResult;
+    }
+    for (const entry of revResult.value.revokedKeys) {
+      revokedKeyIds.add(entry.keyId);
+    }
+  }
+
+  const certResult = verifyReleaseCertificate(timestamp.signingCert, {
+    trustAnchors: options.trustAnchors,
+    now: options.now,
+    clockSkewToleranceMs: options.clockSkewToleranceMs,
+    referenceTime: timestamp.publishedAt,
+    allowedPurposes: ["update-timestamp-signing", "update-feed-signing"],
+    revokedKeyIds,
+  });
+  if (!certResult.ok) {
+    return certResult;
+  }
+
+  const sigCheck = verifyHybridDocument(
+    DOMAIN_UPDATE_TIMESTAMP,
+    timestamp as unknown as Record<string, unknown>,
+    certResult.value.publicKeys,
+  );
+  if (!sigCheck.ok) {
+    return {
+      ok: false,
+      code: `timestamp_${sigCheck.code}`,
+      reason: `Timestamp verification failed: ${sigCheck.reason}`,
+    };
+  }
+
+  return { ok: true, value: timestamp };
 }
 
 /** Signs a minnex.update-feed/1 document with Release Signing keys. */
@@ -442,15 +671,20 @@ export interface VerifyFeedOptions {
   minFeedSequence?: number;
   /** Anti-rollback floor for revocations.sequence when revocations is provided. */
   minRevocationSequence?: number;
+  /** Trusted wall-clock current time. Defaults to new Date(). */
+  now?: Date | string;
+  /** Clock-skew tolerance in ms for publishedAt / notBefore checks. Defaults to CLOCK_SKEW_TOLERANCE_MS (5 minutes). */
+  clockSkewToleranceMs?: number;
 }
 
 /**
  * Verifies a signed minnex.update-feed/1 document end-to-end:
  * 1. Validates strict wire schema and optional app id parity.
- * 2. Enforces monotonic feedSequence anti-rollback.
- * 3. Verifies revocations.json (if supplied) with monotonic sequence enforcement.
- * 4. Verifies signingCert against Cold Root trust anchors (both Ed25519 AND ML-DSA-65),
- *    checks cert validity window against feed.publishedAt, and rejects if either rootKeyId or keyId is revoked.
+ * 2. Enforces monotonic feedSequence anti-rollback and wall-clock freshness (`publishedAt <= now + 5m`, `now <= expiresAt`).
+ * 3. Verifies revocations.json (if supplied) with monotonic sequence & wall-clock enforcement.
+ * 4. Verifies signingCert against Cold Root trust anchors (both Ed25519 AND ML-DSA-65), requiring
+ *    purpose === "update-feed-signing", checking root & cert validity windows against BOTH trusted wall-clock `now`
+ *    AND `feed.publishedAt`, and rejecting if either rootKeyId or keyId is revoked.
  * 5. Verifies BOTH Ed25519 AND ML-DSA-65 signatures on the feed using signingCert.publicKeys.
  */
 export function verifyFeed(
@@ -480,12 +714,34 @@ export function verifyFeed(
     };
   }
 
+  const nowMs = resolveTimeMs(options.now, () => Date.now());
+  if (!Number.isFinite(nowMs)) {
+    return { ok: false, code: "invalid_reference_time", reason: "Current wall-clock time is not valid." };
+  }
+  const skewMs = options.clockSkewToleranceMs ?? CLOCK_SKEW_TOLERANCE_MS;
+  if (Date.parse(feed.publishedAt) > nowMs + skewMs) {
+    return {
+      ok: false,
+      code: "feed_published_in_future",
+      reason: `Update feed publishedAt (${feed.publishedAt}) is in the future relative to current time.`,
+    };
+  }
+  if (feed.expiresAt !== undefined && nowMs > Date.parse(feed.expiresAt)) {
+    return {
+      ok: false,
+      code: "feed_expired",
+      reason: `Update feed expired at ${feed.expiresAt}.`,
+    };
+  }
+
   const revokedKeyIds = new Set<string>(options.cachedRevokedKeyIds ?? []);
   let verifiedRevocations: KeyRevocationList | undefined;
   if (options.revocations !== undefined && options.revocations !== null) {
     const revResult = verifyRevocationList(options.revocations, {
       trustAnchors: options.trustAnchors,
       minSequence: options.minRevocationSequence,
+      now: options.now,
+      clockSkewToleranceMs: options.clockSkewToleranceMs,
     });
     if (!revResult.ok) {
       return revResult;
@@ -498,7 +754,10 @@ export function verifyFeed(
 
   const certResult = verifyReleaseCertificate(feed.signingCert, {
     trustAnchors: options.trustAnchors,
+    now: options.now,
+    clockSkewToleranceMs: options.clockSkewToleranceMs,
     referenceTime: feed.publishedAt,
+    allowedPurposes: ["update-feed-signing"],
     revokedKeyIds,
   });
   if (!certResult.ok) {
