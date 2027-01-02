@@ -34,6 +34,7 @@ import {
   rewriteLinuxFpmOptions,
   rewriteNsisExtractAppPackage,
 } from "../src/builder.js";
+import { main as cliMain } from "../src/cli.js";
 import { cliShimName, unixCliShim, windowsCliLauncherSource } from "../src/cli-shim.js";
 import { electronExecutablePath } from "../src/fetch-electron.js";
 import { packagedInstallDirectory } from "../src/home.js";
@@ -1060,6 +1061,69 @@ describe("six-architecture target matrix and four Linux formats", () => {
     expect(() => mergeUpdateFiles([x64Yml, arm64Yml], "1.0.1")).toThrow(/disagree on version/);
     expect(() => mergeUpdateFiles([x64Yml, x64Yml.replace(/AAA/g, "CCC")], "1.0.0")).toThrow(/Conflicting sha512/);
     expect(() => mergeUpdateFiles([x64Yml.replace("Minnex.Photos-1.0.0-windows-x64.exe", "../escape.exe")], "1.0.0")).toThrow(/outside the release/);
+  });
+
+  it("prefers .zip over .dmg for macOS top-level path in mergeUpdateFiles and exposes atomic CLI merge-update-files", async () => {
+    const macArm64Yml = [
+      "version: 1.0.0",
+      "files:",
+      "  - url: Minnex.Study-1.0.0-macos-arm64.zip",
+      "    sha512: ARM64_ZIP_SHA512",
+      "    size: 91000000",
+      "    blockMapSize: 96000",
+      "  - url: Minnex.Study-1.0.0-macos-arm64.dmg",
+      "    sha512: ARM64_DMG_SHA512",
+      "    size: 95000000",
+      "path: Minnex.Study-1.0.0-macos-arm64.zip",
+      "sha512: ARM64_ZIP_SHA512",
+      "releaseDate: '2027-01-02T00:00:00.000Z'",
+      "",
+    ].join("\n");
+    const macX64Yml = [
+      "version: 1.0.0",
+      "files:",
+      "  - url: Minnex.Study-1.0.0-macos-x64.zip",
+      "    sha512: X64_ZIP_SHA512",
+      "    size: 93000000",
+      "    blockMapSize: 98000",
+      "  - url: Minnex.Study-1.0.0-macos-x64.dmg",
+      "    sha512: X64_DMG_SHA512",
+      "    size: 97000000",
+      "path: Minnex.Study-1.0.0-macos-x64.zip",
+      "sha512: X64_ZIP_SHA512",
+      "releaseDate: '2027-01-02T00:00:00.000Z'",
+      "",
+    ].join("\n");
+
+    // Both arm64 + x64: even though .dmg sorts alphabetically before .zip, top-level path MUST be -x64.zip for Squirrel.Mac!
+    const mergedMac = mergeUpdateFiles([macArm64Yml, macX64Yml], "1.0.0");
+    expect(mergedMac).toContain("url: Minnex.Study-1.0.0-macos-arm64.dmg");
+    expect(mergedMac).toContain("url: Minnex.Study-1.0.0-macos-arm64.zip");
+    expect(mergedMac).toContain("url: Minnex.Study-1.0.0-macos-x64.dmg");
+    expect(mergedMac).toContain("url: Minnex.Study-1.0.0-macos-x64.zip");
+    expect(mergedMac).toContain("blockMapSize: 98000");
+    expect(mergedMac).toContain("\npath: Minnex.Study-1.0.0-macos-x64.zip\nsha512: X64_ZIP_SHA512\n");
+
+    // Single-arch arm64 macOS (.dmg + .zip): top-level path MUST still be -arm64.zip (not .dmg)!
+    const mergedArmOnly = mergeUpdateFiles([macArm64Yml], "1.0.0");
+    expect(mergedArmOnly).toContain("\npath: Minnex.Study-1.0.0-macos-arm64.zip\nsha512: ARM64_ZIP_SHA512\n");
+
+    // CLI merge-update-files writes atomically and preserves existing file on error.
+    const dir = mkdtempSync(path.join(os.tmpdir(), "minnex-merge-cli-"));
+    const armFile = path.join(dir, "arm64-latest-mac.yml");
+    const x64File = path.join(dir, "x64-latest-mac.yml");
+    const outFile = path.join(dir, "out", "latest-mac.yml");
+    writeFileSync(armFile, macArm64Yml);
+    writeFileSync(x64File, macX64Yml);
+
+    expect(await cliMain(["merge-update-files", "--out", outFile, "--version", "1.0.0", armFile, x64File])).toBe(0);
+    expect(readFileSync(outFile, "utf8")).toBe(mergedMac);
+    expect(readdirSync(path.dirname(outFile))).toEqual(["latest-mac.yml"]);
+
+    // Failing merge leaves existing outFile untouched and leaves zero .tmp files.
+    expect(await cliMain(["merge-update-files", "--out", outFile, "--version", "9.9.9", armFile, x64File])).toBe(1);
+    expect(readFileSync(outFile, "utf8")).toBe(mergedMac);
+    expect(readdirSync(path.dirname(outFile))).toEqual(["latest-mac.yml"]);
   });
 });
 

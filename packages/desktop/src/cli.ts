@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { type LinuxFormat } from "./builder.js";
@@ -57,8 +58,8 @@ const USAGE = `Usage: minnex-desktop <command>
       Writes a deterministic Arch Linux PKGBUILD (minnex-<app>-bin) matching the .pkg.tar.zst SHA-256 digests in <release-dir>.
   runner-matrix [--profile <github|avrea|blacksmith>] [--macos-runner <github|self-hosted>] [--release]
       Prints the JSON runner slot, build matrix, and smoke matrix for RUNNER_PROFILE.
-  merge-updates --out <file> [--version <ver>] <file1.yml> [file2.yml ...]
-      Merges per-architecture Windows update YAML files into one combined update manifest.
+  merge-update-files --out <file> [--version <ver>] <file1.yml> [file2.yml ...]
+      Merges per-architecture Windows or macOS update YAML files into one combined update manifest (alias: merge-updates).
   inspect-asar <release-dir> [--require <path>]... [--forbid <prefix>]...
       Checks every app.asar: no source maps, required files present, nothing under a forbidden prefix.
   extract <release-dir> --out <dir> [--lockfile <pnpm-lock.yaml>]
@@ -95,6 +96,7 @@ const USAGE = `Usage: minnex-desktop <command>
       --artifacts-dir <dir> --revocations <revocations.json> (--previous-feed <minnex-update.json> | --min-seq 1)
       --repo <owner/repo> --commit <40-hex-sha> --tag <vX.Y.Z> --workflow <signer-workflow>
       [--repo-dir <dir>] [--expected-tag-signer <identity>]
+      [--include-sibling-artifacts --download-base-url <url>]
       [--timestamp-out <timestamp.json>] [--previous-timestamp <timestamp.json>]
       [--cert <release-cert.json>] [--timestamp-cert <timestamp-cert.json>] [--trust-anchor <root-anchor.public.json>]
       [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--timestamp-offline-vault <path>]
@@ -311,16 +313,28 @@ export async function main(argv: string[], io?: CliIoOptions): Promise<number> {
         out(JSON.stringify(resolved, null, 2));
         return 0;
       }
-      case "merge-updates": {
+      case "merge-updates":
+      case "merge-update-files": {
         const targetOut = flag(args, "--out");
         const version = flag(args, "--version");
         const inputs = positionals(args, ["--out", "--version"]);
-        if (!targetOut || inputs.length === 0) throw new UsageError("merge-updates needs --out <file> <file1.yml> [file2.yml ...].");
+        if (!targetOut || inputs.length === 0) {
+          throw new UsageError(`${command} needs --out <file> <file1.yml> [file2.yml ...].`);
+        }
         const merged = mergeUpdateFiles(
           inputs.map((file) => readFileSync(path.resolve(file), "utf8")),
           version,
         );
-        writeFileSync(path.resolve(targetOut), merged);
+        const resolvedOut = path.resolve(targetOut);
+        mkdirSync(path.dirname(resolvedOut), { recursive: true });
+        const tempOut = `${resolvedOut}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
+        try {
+          writeFileSync(tempOut, merged, "utf8");
+          renameSync(tempOut, resolvedOut);
+        } catch (err) {
+          rmSync(tempOut, { force: true });
+          throw err;
+        }
         out(`Merged ${inputs.length} update files into ${targetOut}`);
         return 0;
       }
@@ -555,6 +569,11 @@ export async function main(argv: string[], io?: CliIoOptions): Promise<number> {
         if (minFeedSequence !== undefined && (!Number.isInteger(minFeedSequence) || minFeedSequence < 1)) {
           throw new UsageError("--min-seq must be a positive integer.");
         }
+        const includeSiblingArtifacts = args.includes("--include-sibling-artifacts");
+        const downloadBaseUrl = flag(args, "--download-base-url");
+        if (includeSiblingArtifacts && !downloadBaseUrl) {
+          throw new UsageError("sign-release --include-sibling-artifacts requires --download-base-url <url>.");
+        }
 
         let passphrase = env.MINNEX_RELEASE_VAULT_PASSPHRASE ?? env.MINNEX_OFFLINE_VAULT_PASSPHRASE;
         if (args.includes("--passphrase-stdin")) {
@@ -605,6 +624,7 @@ export async function main(argv: string[], io?: CliIoOptions): Promise<number> {
           trustAnchors,
           outFile: path.resolve(outFile),
           timestampOutFile: flag(args, "--timestamp-out") ? path.resolve(flag(args, "--timestamp-out")!) : undefined,
+          ...(includeSiblingArtifacts ? { includeSiblingArtifacts: true, downloadBaseUrl } : {}),
           custody: {
             env,
             vault: flag(args, "--vault"),

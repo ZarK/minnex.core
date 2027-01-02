@@ -33,6 +33,7 @@ import {
   UPDATE_FEED_FORMAT,
   UPDATE_TIMESTAMP_FORMAT,
   compareSemver,
+  isValidSemver,
   parseHybridPublicKeys,
   parseKeyRevocationList,
   parseReleaseManifest,
@@ -1439,6 +1440,10 @@ export interface SignReleaseFeedOptions {
   outFile?: string;
   /** Optional output path to write `timestamp.json` (defaults to sibling `timestamp.json` next to `outFile`). */
   timestampOutFile?: string;
+  /** Optional: automatically collect sibling release artifacts from `SHA256SUMS.txt` + `artifactsDir` into `additionalArtifacts`. */
+  includeSiblingArtifacts?: boolean;
+  /** Base download URL used when `includeSiblingArtifacts` is true. */
+  downloadBaseUrl?: string;
   now?: Date;
 }
 
@@ -1458,8 +1463,21 @@ const EXECUTABLE_ARTIFACT_EXTS = [
   ".tgz",
 ];
 
-function isExecutableArtifactFilename(filename: string): boolean {
-  const lower = filename.toLowerCase();
+const SOURCE_ARCHIVE_EXT_RE = /\.(?:tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|zip)$/i;
+const LGPL_ARCHIVE_TOKEN_RE = /(?:^|[-_.])lgpl(?:[-_.]|$)/i;
+const SOURCE_SUFFIX_ARCHIVE_RE = /-sources?\.(?:tar\.gz|tar\.xz|tgz|zip)$/i;
+const PLATFORM_ARCH_INSTALLER_RE =
+  /(?:-(?:windows|macos|linux|win|osx|darwin)-(?:x64|arm64|amd64|x86_64|aarch64)|-(?:x64|arm64|amd64|x86_64|aarch64)-(?:windows|macos|linux|win|osx|darwin))(?:[-.]|$)/i;
+
+/**
+ * Classifies whether a release filename in `SHA256SUMS.txt` is an executable installer/package
+ * that must be declared and SLSA-attested in the signed channel head.
+ * Excludes metadata/signature files and LGPL or source-code tarballs/archives, while keeping
+ * any archive carrying a platform+architecture installer tuple classified as executable.
+ */
+export function isExecutableArtifactFilename(filename: string): boolean {
+  const base = path.basename(filename);
+  const lower = base.toLowerCase();
   if (
     lower.endsWith(".blockmap") ||
     lower.endsWith(".yml") ||
@@ -1468,11 +1486,32 @@ function isExecutableArtifactFilename(filename: string): boolean {
     lower.endsWith(".json") ||
     lower.endsWith(".txt") ||
     lower.endsWith(".asc") ||
-    path.basename(filename) === "PKGBUILD"
+    base === "PKGBUILD"
   ) {
     return false;
   }
+  if (!PLATFORM_ARCH_INSTALLER_RE.test(base) && !lower.endsWith(".pkg.tar.zst")) {
+    if (SOURCE_SUFFIX_ARCHIVE_RE.test(base)) {
+      return false;
+    }
+    if (SOURCE_ARCHIVE_EXT_RE.test(lower) && LGPL_ARCHIVE_TOKEN_RE.test(base)) {
+      return false;
+    }
+  }
   return EXECUTABLE_ARTIFACT_EXTS.some((ext) => lower.endsWith(ext));
+}
+
+function assertSafeArtifactBasename(filename: string, label = "Artifact filename"): void {
+  if (
+    typeof filename !== "string" ||
+    filename.trim() === "" ||
+    filename !== path.basename(filename) ||
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("..")
+  ) {
+    throw new Error(`${label} "${String(filename)}" must be a safe basename.`);
+  }
 }
 
 function parseSha256Sums(text: string): Map<string, string> {
@@ -1483,6 +1522,7 @@ function parseSha256Sums(text: string): Map<string, string> {
     const match = /^([0-9a-f]{64})\s+\*?(.+)$/.exec(trimmed);
     if (!match) throw new Error(`Malformed SHA256SUMS line: ${trimmed}`);
     const filename = match[2]!.trim();
+    assertSafeArtifactBasename(filename, "SHA256SUMS entry");
     const hash = match[1]!;
     const existing = map.get(filename);
     if (existing !== undefined && existing !== hash) {
@@ -1491,6 +1531,161 @@ function parseSha256Sums(text: string): Map<string, string> {
     map.set(filename, hash);
   }
   return map;
+}
+
+interface VerifiedDiskArtifactDigest {
+  artifactPath: string;
+  sizeBytes: number;
+  sha256: string;
+  sha512: string;
+  blockmapSha256?: string;
+}
+
+function inspectChecksummedArtifactFile(
+  absArtifactsDir: string,
+  filename: string,
+  sums: ReadonlyMap<string, string>,
+  requireBlockmap: boolean,
+  cache?: Map<string, VerifiedDiskArtifactDigest>,
+): VerifiedDiskArtifactDigest {
+  assertSafeArtifactBasename(filename);
+  const expectedSum = sums.get(filename);
+  if (expectedSum === undefined) {
+    throw new Error(`Missing SHA256SUMS.txt entry for artifact "${filename}".`);
+  }
+
+  let cached = cache?.get(filename);
+  if (!cached) {
+    const artifactPath = path.join(absArtifactsDir, filename);
+    if (!existsSync(artifactPath)) {
+      throw new Error(`Artifact file "${filename}" not found in artifactsDir (${absArtifactsDir}).`);
+    }
+    const stat = lstatSync(artifactPath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Artifact "${filename}" must be a regular file, not a symbolic link.`);
+    }
+    const bytes = readFileSync(artifactPath);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (sha256 !== expectedSum) {
+      throw new Error(
+        `Artifact "${filename}" recomputed sha256 (${sha256}) disagrees with SHA256SUMS.txt (${expectedSum}).`,
+      );
+    }
+    const sha512 = createHash("sha512").update(bytes).digest("base64");
+    cached = {
+      artifactPath,
+      sizeBytes: bytes.length,
+      sha256,
+      sha512,
+    };
+    cache?.set(filename, cached);
+  }
+
+  const blockmapName = `${filename}.blockmap`;
+  const blockmapPath = path.join(absArtifactsDir, blockmapName);
+  const blockmapExpectedSum = sums.get(blockmapName);
+  if (requireBlockmap || (blockmapExpectedSum !== undefined && existsSync(blockmapPath))) {
+    if (cached.blockmapSha256 === undefined) {
+      if (!existsSync(blockmapPath)) {
+        throw new Error(`Declared blockmap "${blockmapName}" is missing from artifactsDir (${absArtifactsDir}).`);
+      }
+      const bmStat = lstatSync(blockmapPath);
+      if (bmStat.isSymbolicLink() || !bmStat.isFile()) {
+        throw new Error(`Blockmap "${blockmapName}" must be a regular file, not a symbolic link.`);
+      }
+      const bmSha = createHash("sha256").update(readFileSync(blockmapPath)).digest("hex");
+      if (blockmapExpectedSum === undefined) {
+        throw new Error(`Missing SHA256SUMS.txt entry for declared blockmap "${blockmapName}".`);
+      }
+      if (blockmapExpectedSum !== bmSha) {
+        throw new Error(
+          `Blockmap "${blockmapName}" recomputed sha256 (${bmSha}) disagrees with SHA256SUMS.txt (${blockmapExpectedSum}).`,
+        );
+      }
+      cached.blockmapSha256 = bmSha;
+    }
+  }
+
+  return cached;
+}
+
+export interface CollectSiblingReleaseArtifactsOptions {
+  sha256SumsText: string;
+  artifactsDir: string;
+  primaryArtifacts: Record<string, FeedArtifactEntry>;
+  downloadBaseUrl: string;
+  version: string;
+}
+
+function collectSiblingReleaseArtifactsInternal(
+  options: CollectSiblingReleaseArtifactsOptions,
+  parsedSums?: ReadonlyMap<string, string>,
+  digestCache?: Map<string, VerifiedDiskArtifactDigest>,
+): FeedArtifactEntry[] {
+  if (!isValidSemver(options.version)) {
+    throw new Error(`collectSiblingReleaseArtifacts requires a valid semantic version, got "${String(options.version)}".`);
+  }
+  if (typeof options.downloadBaseUrl !== "string" || options.downloadBaseUrl.trim() === "") {
+    throw new Error("collectSiblingReleaseArtifacts requires a non-empty downloadBaseUrl.");
+  }
+  const normalizedBaseUrl = options.downloadBaseUrl.trim().replace(/\/+$/, "");
+  let parsedBaseUrl: URL;
+  try {
+    parsedBaseUrl = new URL(normalizedBaseUrl);
+  } catch {
+    throw new Error(`Invalid downloadBaseUrl "${options.downloadBaseUrl}".`);
+  }
+  if (parsedBaseUrl.protocol !== "https:" && parsedBaseUrl.protocol !== "http:") {
+    throw new Error(`downloadBaseUrl "${options.downloadBaseUrl}" must use https or http.`);
+  }
+  if (typeof options.artifactsDir !== "string" || !existsSync(path.resolve(options.artifactsDir))) {
+    throw new Error("collectSiblingReleaseArtifacts requires an existing artifactsDir.");
+  }
+
+  const sums = parsedSums ?? parseSha256Sums(options.sha256SumsText);
+  const absArtifactsDir = path.resolve(options.artifactsDir);
+  const primaryFilenames = new Set<string>(Object.values(options.primaryArtifacts).map((entry) => entry.filename));
+  const escapedVersion = options.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const hasPrerelease = parseSemver(options.version).prerelease.length > 0;
+  const versionTokenRe = hasPrerelease
+    ? new RegExp(`(?<![0-9])${escapedVersion}(?![0-9])`)
+    : new RegExp(`(?<![0-9])${escapedVersion}(?![0-9])(?!-(?:rc|beta|alpha|pre|dev)(?:[.-]|$))`, "i");
+
+  const collected: FeedArtifactEntry[] = [];
+  const sortedNames = [...sums.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const filename of sortedNames) {
+    if (!isExecutableArtifactFilename(filename)) continue;
+    if (primaryFilenames.has(filename)) continue;
+    if (!versionTokenRe.test(filename)) continue;
+
+    const inspected = inspectChecksummedArtifactFile(absArtifactsDir, filename, sums, false, digestCache);
+    const entry: FeedArtifactEntry = {
+      filename,
+      url: `${normalizedBaseUrl}/${encodeURIComponent(filename)}`,
+      sizeBytes: inspected.sizeBytes,
+      sha256: inspected.sha256,
+      sha512: inspected.sha512,
+    };
+    if (inspected.blockmapSha256 !== undefined) {
+      const blockmapName = `${filename}.blockmap`;
+      entry.blockmapUrl = `${normalizedBaseUrl}/${encodeURIComponent(blockmapName)}`;
+      entry.blockmapSha256 = inspected.blockmapSha256;
+    }
+    collected.push(entry);
+  }
+
+  return collected;
+}
+
+/**
+ * Inspects `SHA256SUMS.txt` and `artifactsDir` for remaining executable release artifacts belonging to
+ * `version` that are not already declared in `primaryArtifacts`, computes exact `sizeBytes`, `sha256`,
+ * and `sha512` (plus `.blockmap` metadata when present in both `SHA256SUMS.txt` and `artifactsDir`),
+ * and returns deterministic `FeedArtifactEntry[]` items suitable for `FeedChannelHead.additionalArtifacts`.
+ * Fails closed if any version-matching executable listed in `SHA256SUMS.txt` is missing from `artifactsDir`.
+ */
+export function collectSiblingReleaseArtifacts(options: CollectSiblingReleaseArtifactsOptions): FeedArtifactEntry[] {
+  return collectSiblingReleaseArtifactsInternal(options);
 }
 
 function resolveRevocationsBytes(input: KeyRevocationList | string | Buffer): { rawBytes: Buffer; parsed: KeyRevocationList } {
@@ -1680,86 +1875,112 @@ export async function signReleaseFeed(
   const absArtifactsDir = path.resolve(options.artifactsDir);
   const declaredNewArtifactNames = new Set<string>();
   const newArtifactAbsPaths: string[] = [];
+  const digestCache = new Map<string, VerifiedDiskArtifactDigest>();
 
-  const verifyNewChannelHead = (head: FeedChannelHead, channelName: "latest" | "beta"): FeedChannelHead => {
+  const verifyNewChannelHead = (rawHead: FeedChannelHead, channelName: "latest" | "beta"): FeedChannelHead => {
+    let head = rawHead;
+    if (options.includeSiblingArtifacts) {
+      if (typeof options.downloadBaseUrl !== "string" || options.downloadBaseUrl.trim() === "") {
+        throw new Error("signReleaseFeed with includeSiblingArtifacts requires downloadBaseUrl (--download-base-url).");
+      }
+      const alreadyDeclared: Record<string, FeedArtifactEntry> = { ...head.artifacts };
+      for (const [idx, extra] of (head.additionalArtifacts ?? []).entries()) {
+        alreadyDeclared[`__additional_${idx}`] = extra;
+      }
+      const siblings = collectSiblingReleaseArtifactsInternal(
+        {
+          sha256SumsText: options.sha256SumsText,
+          artifactsDir: absArtifactsDir,
+          primaryArtifacts: alreadyDeclared,
+          downloadBaseUrl: options.downloadBaseUrl,
+          version: head.version,
+        },
+        sums,
+        digestCache,
+      );
+      if (head.additionalArtifacts !== undefined || siblings.length > 0) {
+        head = {
+          ...head,
+          additionalArtifacts: [...(head.additionalArtifacts ?? []), ...siblings],
+        };
+      }
+    }
+
     const entries = Object.entries(head.artifacts);
     if (entries.length === 0) {
       throw new Error(`New release channel head "${channelName}" (${head.version}) must declare at least one artifact.`);
     }
-    const verifiedArtifacts: Record<string, FeedArtifactEntry> = {};
-    for (const [key, artifact] of entries) {
-      const expectedSum = sums.get(artifact.filename);
-      if (expectedSum === undefined) {
-        throw new Error(`Missing SHA256SUMS.txt entry for artifact "${artifact.filename}".`);
-      }
-      const artifactPath = path.join(absArtifactsDir, artifact.filename);
-      if (!existsSync(artifactPath)) {
-        throw new Error(`Artifact file "${artifact.filename}" not found in artifactsDir (${absArtifactsDir}).`);
-      }
-      const stat = lstatSync(artifactPath);
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        throw new Error(`Artifact "${artifact.filename}" must be a regular file, not a symbolic link.`);
-      }
-      const bytes = readFileSync(artifactPath);
-      const actualSize = bytes.length;
-      const actualSha256 = createHash("sha256").update(bytes).digest("hex");
-      const actualSha512 = createHash("sha512").update(bytes).digest("base64");
 
-      if (actualSha256 !== expectedSum) {
+    const headSeenFilenames = new Set<string>();
+    const verifySingleArtifact = (artifact: FeedArtifactEntry): FeedArtifactEntry => {
+      assertSafeArtifactBasename(artifact.filename);
+      if (headSeenFilenames.has(artifact.filename)) {
+        throw new Error(`Channel head "${channelName}" declares duplicate artifact filename "${artifact.filename}".`);
+      }
+      headSeenFilenames.add(artifact.filename);
+
+      const declaresBlockmap = artifact.blockmapSha256 != null || artifact.blockmapUrl != null;
+      if (declaresBlockmap && !artifact.blockmapSha256) {
+        throw new Error(`Artifact "${artifact.filename}" declares blockmapUrl without blockmapSha256.`);
+      }
+      const inspected = inspectChecksummedArtifactFile(
+        absArtifactsDir,
+        artifact.filename,
+        sums,
+        declaresBlockmap,
+        digestCache,
+      );
+
+      if (inspected.sha256 !== artifact.sha256) {
         throw new Error(
-          `Artifact "${artifact.filename}" recomputed sha256 (${actualSha256}) disagrees with SHA256SUMS.txt (${expectedSum}).`,
+          `Artifact "${artifact.filename}" feed sha256 (${artifact.sha256}) disagrees with actual file bytes (${inspected.sha256}).`,
         );
       }
-      if (actualSha256 !== artifact.sha256) {
+      if (inspected.sizeBytes !== artifact.sizeBytes) {
         throw new Error(
-          `Artifact "${artifact.filename}" feed sha256 (${artifact.sha256}) disagrees with actual file bytes (${actualSha256}).`,
+          `Artifact "${artifact.filename}" feed sizeBytes (${artifact.sizeBytes}) disagrees with actual file size (${inspected.sizeBytes}).`,
         );
       }
-      if (actualSize !== artifact.sizeBytes) {
-        throw new Error(
-          `Artifact "${artifact.filename}" feed sizeBytes (${artifact.sizeBytes}) disagrees with actual file size (${actualSize}).`,
-        );
-      }
-      if (artifact.sha512 !== undefined && artifact.sha512 !== actualSha512) {
+      if (artifact.sha512 !== undefined && artifact.sha512 !== inspected.sha512) {
         throw new Error(`Artifact "${artifact.filename}" feed sha512 disagrees with actual file bytes.`);
       }
-      if (artifact.blockmapSha256 != null || artifact.blockmapUrl != null) {
-        if (!artifact.blockmapSha256) {
-          throw new Error(`Artifact "${artifact.filename}" declares blockmapUrl without blockmapSha256.`);
-        }
+      if (declaresBlockmap && inspected.blockmapSha256 !== artifact.blockmapSha256) {
         const blockmapName = `${artifact.filename}.blockmap`;
-        const blockmapPath = path.join(absArtifactsDir, blockmapName);
-        if (!existsSync(blockmapPath)) {
-          throw new Error(`Declared blockmap "${blockmapName}" is missing from artifactsDir (${absArtifactsDir}).`);
-        }
-        const bmStat = lstatSync(blockmapPath);
-        if (bmStat.isSymbolicLink() || !bmStat.isFile()) {
-          throw new Error(`Blockmap "${blockmapName}" must be a regular file, not a symbolic link.`);
-        }
-        const bmSha = createHash("sha256").update(readFileSync(blockmapPath)).digest("hex");
-        if (bmSha !== artifact.blockmapSha256) {
-          throw new Error(`Blockmap "${blockmapName}" sha256 (${bmSha}) disagrees with feed blockmapSha256 (${artifact.blockmapSha256}).`);
-        }
-        const bmExpectedSum = sums.get(blockmapName);
-        if (bmExpectedSum === undefined) {
-          throw new Error(`Missing SHA256SUMS.txt entry for declared blockmap "${blockmapName}".`);
-        }
-        if (bmExpectedSum !== bmSha) {
-          throw new Error(`Blockmap "${blockmapName}" sha256 disagrees with SHA256SUMS.txt.`);
-        }
+        throw new Error(
+          `Blockmap "${blockmapName}" sha256 (${String(inspected.blockmapSha256)}) disagrees with feed blockmapSha256 (${String(artifact.blockmapSha256)}).`,
+        );
       }
+
       declaredNewArtifactNames.add(artifact.filename);
-      if (!newArtifactAbsPaths.includes(artifactPath)) {
-        newArtifactAbsPaths.push(artifactPath);
+      if (!newArtifactAbsPaths.includes(inspected.artifactPath)) {
+        newArtifactAbsPaths.push(inspected.artifactPath);
       }
-      verifiedArtifacts[key] = {
+      return {
         ...artifact,
-        sizeBytes: actualSize,
-        sha256: actualSha256,
-        sha512: actualSha512,
+        sizeBytes: inspected.sizeBytes,
+        sha256: inspected.sha256,
+        sha512: inspected.sha512,
       };
+    };
+
+    const verifiedArtifacts: Record<string, FeedArtifactEntry> = {};
+    for (const [key, artifact] of entries) {
+      verifiedArtifacts[key] = verifySingleArtifact(artifact);
     }
-    return { version: head.version, artifacts: verifiedArtifacts };
+
+    let verifiedAdditional: FeedArtifactEntry[] | undefined;
+    if (head.additionalArtifacts !== undefined) {
+      if (!Array.isArray(head.additionalArtifacts)) {
+        throw new Error(`Channel head "${channelName}" additionalArtifacts must be an array.`);
+      }
+      verifiedAdditional = head.additionalArtifacts.map((artifact) => verifySingleArtifact(artifact));
+    }
+
+    return {
+      version: head.version,
+      artifacts: verifiedArtifacts,
+      ...(verifiedAdditional !== undefined ? { additionalArtifacts: verifiedAdditional } : {}),
+    };
   };
 
   let verifiedLatestHead: FeedChannelHead;

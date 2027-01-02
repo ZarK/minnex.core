@@ -129,6 +129,8 @@ export {
   INVITE_USAGE_MODES,
   PAIRING_RESPONSE_HEADERS,
   SECURITY_POLICY_FORMAT,
+  SecurityPolicyError,
+  applySecurityPolicyPatch,
   authorizeInboundRequest,
   authorizeOutboundCompute,
   buildSafePairingQrUrl,
@@ -185,16 +187,23 @@ export type {
   LegacyNetworkStateV1,
   OutboundComputeDecision,
   OutboundComputeDenyCode,
+  OutboundPeerPatchEntry,
   OutboundPeerPolicy,
   PairedDeviceAuthContext,
   PairedDeviceRecord,
   PairingUrlInspection,
   ResolveInviteCookiesResult,
+  SecurityPolicy,
   SecurityPolicyCapabilities,
+  SecurityPolicyCapabilitiesPatch,
   SecurityPolicyDocument,
+  SecurityPolicyErrorCode,
+  SecurityPolicyPatch,
   ShareAppEntry,
+  ShareAppPatchEntry,
   TailscaleBindResolution,
   TransportPolicy,
+  TransportPolicyPatch,
 } from "./security-policy.js";
 export { MDNS_MULTICAST_ADDRESS, MDNS_PORT, MDNS_SERVICE_TYPE, buildMdnsPtrQuery, createMdnsBrowser, parseMdnsResponse } from "./mdns.js";
 export type { DiscoveredGatewayPeer, MdnsBrowser, MdnsBrowserOptions, MdnsSocketLike } from "./mdns.js";
@@ -276,6 +285,7 @@ export {
   compareSemver,
   defaultUpdateSettingsV2,
   isValidSemver,
+  parseFeedChannelHead,
   parseHybridPublicKeys,
   parseHybridSignatures,
   parseKeyRevocationList,
@@ -376,6 +386,11 @@ export type {
   RetainPrevBinaryOptions,
   RetainPrevBinaryResult,
 } from "./prev-binary.js";
+export {
+  collectSiblingReleaseArtifacts,
+  isExecutableArtifactFilename,
+} from "./update-signing-custody.js";
+export type { CollectSiblingReleaseArtifactsOptions } from "./update-signing-custody.js";
 export {
   DEFAULT_PAIRING_CLIENT_ID,
   DEFAULT_PAIRING_SERVER_ID,
