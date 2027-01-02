@@ -5,21 +5,36 @@ import type { DesktopTarget } from "./builder.js";
 import { packageManagerUpgradeCommand, type BinaryInstallKind } from "./prev-binary.js";
 import { checkHostVersionAlignment, type RemoteHostCompatibility } from "./remote.js";
 import { SMOKE_ENV } from "./smoke.js";
-import { defaultUpdateFeedUrl } from "./update-keys.js";
+import { verifyFeed, verifyRevocationList, verifyUpdateTimestamp } from "./update-crypto.js";
 import {
+  COMPILED_COLD_ROOT_KEYS,
+  DEFAULT_REVOCATIONS_URL,
+  defaultSignedFeedManifestUrl,
+  defaultTimestampUrl,
+  defaultUpdateFeedUrl,
+  type ColdRootTrustAnchor,
+} from "./update-keys.js";
+import {
+  CLOCK_SKEW_TOLERANCE_MS,
   UPDATE_SETTINGS_SCHEMA_V1,
   UPDATE_SETTINGS_SCHEMA_V2,
   compareSemver,
   defaultUpdateSettingsV2,
+  parseSemver,
+  parseUpdatePolicy,
   parseUpdateSettingsV2,
   type FeedArtifactEntry,
+  type KeyRevocationList,
+  type PausedSurfaceRecord,
   type ReleaseManifest,
   type ReleaseMigrationMeta,
   type RolledBackVersionRecord,
   type SecurityScope,
   type UpdateCategory,
   type UpdateFeedDocument,
+  type UpdatePolicyDocument,
   type UpdateSettingsV2,
+  type UpdateTimestampDocument,
 } from "./update-schemas.js";
 
 /**
@@ -60,6 +75,7 @@ export interface UpdaterLike {
   downloadUpdate(): Promise<unknown>;
   quitAndInstall(isSilent?: boolean, isForceRunAfter?: boolean): void;
   on(event: "error", listener: (error: Error) => void): unknown;
+  on(event: "update-downloaded", listener: (info: { version?: string; downloadedFile?: string }) => void): unknown;
 }
 
 export interface UpdateSupport {
@@ -349,6 +365,9 @@ export type ResolvedUpdatePlan =
       targetVersion: string;
       rolledBackVersion: string;
       record: RolledBackVersionRecord;
+      pauseSurfaces: SecurityScope[];
+      advisoryId: string | null;
+      securityRequiredVersion: string | null;
     }
   | {
       action: "deferred_for_host";
@@ -357,6 +376,9 @@ export type ResolvedUpdatePlan =
       hostName: string;
       hostVersion: string;
       message: string;
+      pauseSurfaces: SecurityScope[];
+      advisoryId: string | null;
+      securityRequiredVersion: string | null;
     }
   | {
       action: "update_available";
@@ -370,6 +392,8 @@ export type ResolvedUpdatePlan =
       autoInstallOnAppQuit: boolean;
       requireUserConfirmBeforeInstall: boolean;
       pauseSurfaces: SecurityScope[];
+      advisoryId: string | null;
+      securityRequiredVersion: string | null;
       migrationMeta: MergedMigrationMeta | null;
       manualReason: string | null;
       manualCommand: string | null;
@@ -402,6 +426,67 @@ function mergeMigrationMeta(current: MergedMigrationMeta | null, next: ReleaseMi
 }
 
 /**
+ * Merges active security pause state into persisted `updates.json` records.
+ * NEVER clears an active security pause on rollback suppression, host deferral, offline mode,
+ * or failed network check (`plan === null`) until `compareSemver(installedVersion, requiredVersion) >= 0`
+ * (or a strictly higher-sequence verified feed removes the advisory).
+ */
+export function mergePersistedPausedSurfaces(
+  existing: readonly PausedSurfaceRecord[],
+  plan: ResolvedUpdatePlan | null,
+  installedVersion: string,
+  options: { verifiedFeedSequenceAdvanced?: boolean } = {},
+): PausedSurfaceRecord[] {
+  const activeFromPlan = new Map<"network" | "node", PausedSurfaceRecord>();
+  if (
+    plan &&
+    (plan.action === "update_available" ||
+      plan.action === "suppressed_rolled_back" ||
+      plan.action === "deferred_for_host")
+  ) {
+    const reqVersion = plan.securityRequiredVersion ?? plan.targetVersion;
+    for (const scope of plan.pauseSurfaces) {
+      const concreteScopes: Array<"network" | "node"> =
+        scope === "always" ? ["network", "node"] : [scope];
+      for (const concrete of concreteScopes) {
+        if (compareSemver(installedVersion, reqVersion) < 0) {
+          activeFromPlan.set(concrete, {
+            scope: concrete,
+            requiredVersion: reqVersion,
+            ...(plan.advisoryId ? { advisoryId: plan.advisoryId } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  const merged = new Map<"network" | "node", PausedSurfaceRecord>();
+  const canClearViaHigherVerifiedFeed =
+    options.verifiedFeedSequenceAdvanced === true &&
+    plan !== null &&
+    (plan.action === "update_available" || plan.action === "up_to_date");
+
+  for (const record of existing) {
+    if (compareSemver(installedVersion, record.requiredVersion) >= 0) {
+      continue;
+    }
+    if (canClearViaHigherVerifiedFeed && !activeFromPlan.has(record.scope)) {
+      continue;
+    }
+    merged.set(record.scope, { ...record });
+  }
+
+  for (const [scope, incoming] of activeFromPlan) {
+    const prev = merged.get(scope);
+    if (!prev || compareSemver(incoming.requiredVersion, prev.requiredVersion) >= 0) {
+      merged.set(scope, incoming);
+    }
+  }
+
+  return [...merged.values()].sort((a, b) => (a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0));
+}
+
+/**
  * Resolves the effective update plan across all skipped releases `(installedVersion, targetVersion]`
  * for a dual-signed `minnex.update-feed/1` document (Spec §2.4).
  */
@@ -430,6 +515,44 @@ export function resolveEffectiveUpdatePlan(
     };
   }
 
+  // Collect releases in (installedVersion, targetVersion] sorted ascending by semver.
+  // On the stable `latest` channel, exclude prerelease manifests (e.g. beta trials between two stables).
+  const range = feed.releases
+    .filter((r) => {
+      if (compareSemver(r.version, context.installedVersion) <= 0) return false;
+      if (compareSemver(r.version, targetVersion) > 0) return false;
+      if (context.channel === "latest" && parseSemver(r.version).prerelease.length > 0) return false;
+      return true;
+    })
+    .sort((a, b) => compareSemver(a.version, b.version));
+
+  // Pre-compute active security pause surfaces across applicable releases BEFORE any early returns
+  // (`suppressed_rolled_back`, `deferred_for_host`) so security restrictions survive rollbacks & deferrals.
+  const cap = context.capabilities ?? {};
+  const pauseSurfaces = new Set<SecurityScope>();
+  let advisoryId: string | null = null;
+  let securityRequiredVersion: string | null = null;
+
+  for (const r of range) {
+    const platformApplies = r.platforms.includes("all") || r.platforms.includes(context.target);
+    if (!platformApplies) continue;
+    if (r.security != null) {
+      const scope = r.security.scope;
+      const active =
+        scope === "always" ||
+        (scope === "network" && Boolean(cap.networkGatewayEnabled || cap.onlineEnabled)) ||
+        (scope === "node" && Boolean(cap.nodePairedOrListening));
+      if (active && r.security.pauseSurfaceUntilUpdated) {
+        pauseSurfaces.add(scope);
+        if (r.security.advisoryId) advisoryId = r.security.advisoryId;
+        if (securityRequiredVersion === null || compareSemver(r.version, securityRequiredVersion) > 0) {
+          securityRequiredVersion = r.version;
+        }
+      }
+    }
+  }
+  const activePauseList = [...pauseSurfaces];
+
   // Skip rolledBackVersions unless a newer release strictly > max(rolledBackVersions) exists.
   const rolledBackEntries = Object.entries(context.rolledBackVersions ?? {});
   if (rolledBackEntries.length > 0) {
@@ -446,18 +569,12 @@ export function resolveEffectiveUpdatePlan(
         targetVersion,
         rolledBackVersion: maxRolledBack[0],
         record: maxRolledBack[1],
+        pauseSurfaces: activePauseList,
+        advisoryId,
+        securityRequiredVersion,
       };
     }
   }
-
-  // Collect releases in (installedVersion, targetVersion] sorted ascending by semver.
-  const range = feed.releases
-    .filter(
-      (r) =>
-        compareSemver(r.version, context.installedVersion) > 0 &&
-        compareSemver(r.version, targetVersion) <= 0,
-    )
-    .sort((a, b) => compareSemver(a.version, b.version));
 
   const targetRelease = range.find((r) => r.version === targetVersion) ?? range[range.length - 1] ?? null;
 
@@ -478,6 +595,9 @@ export function resolveEffectiveUpdatePlan(
         hostName: alignment.hostName,
         hostVersion: alignment.hostVersion,
         message: alignment.message,
+        pauseSurfaces: activePauseList,
+        advisoryId,
+        securityRequiredVersion,
       };
     }
     if (!alignment.aligned && alignment.direction === "host_ahead_of_client") {
@@ -492,12 +612,10 @@ export function resolveEffectiveUpdatePlan(
   let effectiveCategory: UpdateCategory = "silent";
   let requiresMigrationSnapshot = false;
   let requiresPrevBinaryRetention = false;
-  const pauseSurfaces = new Set<SecurityScope>();
   let migrationMeta: MergedMigrationMeta | null = null;
   let manualReason: string | null = null;
   let manualCommand: string | null = null;
   const applicableReleases: ReleaseManifest[] = [];
-  const cap = context.capabilities ?? {};
 
   const isOsManaged = context.installKind === "deb" || context.installKind === "rpm" || context.installKind === "pacman";
   const pkgName = context.packageName ?? (feed.app === "home" ? "minnex" : `minnex-${feed.app}`);
@@ -511,23 +629,30 @@ export function resolveEffectiveUpdatePlan(
   }
 
   for (const r of range) {
+    // Platform filter MUST run BEFORE release-specific rules like manualInstallBelowVersion.
+    const platformApplies = r.platforms.includes("all") || r.platforms.includes(context.target);
+    if (!platformApplies) continue;
+    applicableReleases.push(r);
+
     if (r.manualInstallBelowVersion != null && compareSemver(context.installedVersion, r.manualInstallBelowVersion) < 0) {
       effectiveCategory = maxCategory(effectiveCategory, "manual");
       if (r.manualReason) manualReason = r.manualReason;
     }
 
-    const platformApplies = r.platforms.includes("all") || r.platforms.includes(context.target);
-    if (!platformApplies) continue;
-    applicableReleases.push(r);
-
-    if (r.category === "migration") {
+    // Any applicable release carrying migration metadata ALWAYS requires migration snapshot & .prev retention,
+    // regardless of whether its UI category is "manual", "security", or "migration".
+    if (r.category === "migration" || r.migration != null) {
       requiresMigrationSnapshot = true;
       requiresPrevBinaryRetention = true;
-      effectiveCategory = maxCategory(effectiveCategory, "migration");
       if (r.migration) {
         migrationMeta = mergeMigrationMeta(migrationMeta, r.migration);
       }
-    } else if (r.category === "security" && r.security) {
+      if (r.category === "migration") {
+        effectiveCategory = maxCategory(effectiveCategory, "migration");
+      }
+    }
+
+    if (r.security != null) {
       const scope = r.security.scope;
       const active =
         scope === "always" ||
@@ -535,9 +660,6 @@ export function resolveEffectiveUpdatePlan(
         (scope === "node" && Boolean(cap.nodePairedOrListening));
       if (active) {
         effectiveCategory = maxCategory(effectiveCategory, "security");
-        if (r.security.pauseSurfaceUntilUpdated) {
-          pauseSurfaces.add(scope);
-        }
       } else {
         effectiveCategory = maxCategory(effectiveCategory, "recommended");
       }
@@ -572,7 +694,9 @@ export function resolveEffectiveUpdatePlan(
     requiresPrevBinaryRetention,
     autoInstallOnAppQuit,
     requireUserConfirmBeforeInstall,
-    pauseSurfaces: [...pauseSurfaces],
+    pauseSurfaces: activePauseList,
+    advisoryId,
+    securityRequiredVersion,
     migrationMeta,
     manualReason,
     manualCommand,
@@ -582,7 +706,497 @@ export function resolveEffectiveUpdatePlan(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// UpdateController (24h + [0, 30m] jitter, Offline-only respect, minnex.updates/2 persistence)
+// Unified Signed Authorization Pipeline (Revocations -> TUF Timestamp -> Dual-Signed Feed -> Plan)
+
+const MAX_UPDATE_METADATA_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_REDIRECT_HOPS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "[::1]";
+}
+
+function validatePinnedUpdateUrl(urlString: string, allowLoopbackHttp: boolean): URL {
+  const parsed = new URL(urlString);
+  if (parsed.protocol === "https:") return parsed;
+  if (parsed.protocol === "http:" && allowLoopbackHttp && isLoopbackHost(parsed.hostname)) {
+    return parsed;
+  }
+  throw Object.assign(
+    new Error(`Refusing insecure update metadata URL "${urlString}": HTTPS is required.`),
+    { code: "insecure_url" },
+  );
+}
+
+interface FetchedPinnedDocument {
+  rawBytes: Buffer;
+  sha256: string;
+  sizeBytes: number;
+  json: unknown;
+}
+
+async function fetchPinnedUpdateDocument(
+  urlString: string,
+  options: { fetchFn?: typeof fetch; allowLoopbackHttp?: boolean; timeoutMs?: number } = {},
+): Promise<{ ok: true; doc: FetchedPinnedDocument } | { ok: false; code: string; reason: string }> {
+  const allowLoopbackHttp = options.allowLoopbackHttp === true;
+  let initialUrl: URL;
+  try {
+    initialUrl = validatePinnedUpdateUrl(urlString, allowLoopbackHttp);
+  } catch (error) {
+    return {
+      ok: false,
+      code: (error as { code?: string }).code ?? "invalid_url",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  let currentUrl = initialUrl;
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 15_000);
+    let response: Response;
+    try {
+      response = await fetchFn(currentUrl.href, {
+        method: "GET",
+        redirect: "manual",
+        headers: { accept: "application/json" },
+        signal: controller.signal,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: "network_error",
+        reason: `Failed to fetch ${currentUrl.href}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (REDIRECT_STATUSES.has(response.status)) {
+      if (hop >= MAX_REDIRECT_HOPS) {
+        return { ok: false, code: "too_many_redirects", reason: `Too many redirects fetching ${initialUrl.href}.` };
+      }
+      const location = response.headers.get("location");
+      if (!location) {
+        return { ok: false, code: "invalid_redirect", reason: `Redirect missing Location header from ${currentUrl.href}.` };
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        return { ok: false, code: "invalid_redirect", reason: `Invalid redirect Location "${location}".` };
+      }
+      if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
+        return {
+          ok: false,
+          code: "redirect_protocol_downgrade",
+          reason: `Refusing HTTPS-to-${nextUrl.protocol} redirect from ${currentUrl.href} to ${nextUrl.href}.`,
+        };
+      }
+      if (nextUrl.origin !== initialUrl.origin) {
+        return {
+          ok: false,
+          code: "redirect_cross_origin",
+          reason: `Refusing cross-origin redirect from ${initialUrl.origin} to ${nextUrl.origin}.`,
+        };
+      }
+      try {
+        validatePinnedUpdateUrl(nextUrl.href, allowLoopbackHttp);
+      } catch (error) {
+        return {
+          ok: false,
+          code: "insecure_redirect",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        code: `http_status_${response.status}`,
+        reason: `Update metadata endpoint ${currentUrl.href} returned HTTP ${response.status}.`,
+      };
+    }
+
+    let rawBytes: Buffer;
+    try {
+      rawBytes = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      return {
+        ok: false,
+        code: "read_body_failed",
+        reason: `Failed to read response body from ${currentUrl.href}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (rawBytes.length === 0 || rawBytes.length > MAX_UPDATE_METADATA_BYTES) {
+      return {
+        ok: false,
+        code: "metadata_size_out_of_bounds",
+        reason: `Update metadata size (${rawBytes.length} bytes) from ${currentUrl.href} is out of bounds.`,
+      };
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(rawBytes.toString("utf8"));
+    } catch {
+      return { ok: false, code: "invalid_json", reason: `Update metadata from ${currentUrl.href} is not valid JSON.` };
+    }
+    const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+    return {
+      ok: true,
+      doc: { rawBytes, sha256, sizeBytes: rawBytes.length, json },
+    };
+  }
+
+  return { ok: false, code: "too_many_redirects", reason: `Too many redirects fetching ${initialUrl.href}.` };
+}
+
+export interface SignedUpdateControllerOptions {
+  app: string;
+  /** Baked-in release policy (`minnex.update-policy/1`). When stage === 0, zero network calls occur. */
+  policy?: UpdatePolicyDocument;
+  /** Pinned minnex-update.json URL (used when policy is omitted). */
+  feedUrl?: string;
+  /** Pinned revocations.json URL (used when policy is omitted; never taken from an untrusted feed). */
+  revocationsUrl?: string;
+  /** Pinned timestamp.json URL (used when policy is omitted). */
+  timestampUrl?: string;
+  /** Compiled or test-injected Cold Root trust anchors. Defaults to COMPILED_COLD_ROOT_KEYS. */
+  trustAnchors?: readonly ColdRootTrustAnchor[];
+  target: DesktopTarget;
+  installKind: BinaryInstallKind;
+  /** Self-update support descriptor for this installation. */
+  support?: UpdateSupport;
+  packageName?: string;
+  capabilities?: UpdateCapabilitiesContext | (() => UpdateCapabilitiesContext);
+  remoteHost?: RemoteHostCompatibility | null | (() => RemoteHostCompatibility | null);
+  installedWireProtocolVersion?: number;
+  macBundleReadOnly?: boolean;
+  /** Custom fetch implementation (e.g. Electron net.fetch or unit-test mock). */
+  fetch?: typeof fetch;
+  /** Permits http:// strictly to loopback addresses (127.0.0.1 / localhost / ::1) for local tests. Default false. */
+  allowLoopbackHttp?: boolean;
+  clockSkewToleranceMs?: number;
+  /** Called right after verified revocations are persisted, before timestamp/feed verification. */
+  onRevocationsPersisted?: (state: UpdateSettingsV2) => void;
+  /** Called after a verified feed produces an effective update plan. */
+  onPlanResolved?: (plan: ResolvedUpdatePlan, feed: UpdateFeedDocument) => void;
+  /** Called in installNow() right before quitAndInstall when .prev binary retention / migration prep is required. */
+  beforeMigrationInstall?: (plan: Extract<ResolvedUpdatePlan, { action: "update_available" }>) => Promise<void>;
+}
+
+export interface AuthorizeSignedDesktopUpdateInput {
+  version: string;
+  channel: UpdateChannel;
+  offlineOnly?: boolean;
+  stateFile: UpdateSettingsV2;
+  persistState: (next: UpdateSettingsV2) => void;
+  signed: SignedUpdateControllerOptions;
+  now?: Date;
+}
+
+export type AuthorizeSignedDesktopUpdateResult =
+  | {
+      ok: true;
+      feed: UpdateFeedDocument;
+      timestamp: UpdateTimestampDocument;
+      revocations: KeyRevocationList;
+      plan: ResolvedUpdatePlan;
+      stateFile: UpdateSettingsV2;
+    }
+  | {
+      ok: false;
+      code: string;
+      reason: string;
+      stateFile: UpdateSettingsV2;
+    };
+
+/**
+ * Executes the unified fail-closed desktop signed update authorization chain:
+ * 1. Fetches pinned `revocations.json`, verifies dual Cold Root signatures + monotonic sequence + anti-equivocation,
+ *    and IMMEDIATELY persists revocations state BEFORE evaluating timestamp or feed.
+ * 2. Fetches pinned `timestamp.json`, verifies wall-clock freshness & bindings to `revocations.json` raw bytes/sequence.
+ * 3. Fetches pinned `minnex-update.json`, verifies raw bytes/sequence against `timestamp.json`, verifies dual signatures
+ *    and feed freshness, unwraps `verified.value.feed`, resolves `resolveEffectiveUpdatePlan(...)`, and persists state
+ *    while preserving active `pausedSurfaces`.
+ */
+export async function authorizeSignedDesktopUpdate(
+  input: AuthorizeSignedDesktopUpdateInput,
+): Promise<AuthorizeSignedDesktopUpdateResult> {
+  const { version, channel, offlineOnly, signed } = input;
+  const now = input.now ?? new Date();
+  let currentState: UpdateSettingsV2 = {
+    ...input.stateFile,
+    cachedRevokedKeyIds: [...input.stateFile.cachedRevokedKeyIds],
+    pausedSurfaces: input.stateFile.pausedSurfaces.map((p) => ({ ...p })),
+  };
+
+  let policy: UpdatePolicyDocument | undefined;
+  if (signed.policy !== undefined) {
+    try {
+      policy = parseUpdatePolicy(signed.policy);
+    } catch (error) {
+      return {
+        ok: false,
+        code: "invalid_update_policy",
+        reason: error instanceof Error ? error.message : String(error),
+        stateFile: currentState,
+      };
+    }
+    if (policy.app !== signed.app) {
+      return {
+        ok: false,
+        code: "policy_app_mismatch",
+        reason: `Update policy app "${policy.app}" does not match "${signed.app}".`,
+        stateFile: currentState,
+      };
+    }
+    if (policy.stage === 0) {
+      return {
+        ok: false,
+        code: "stage_0_disabled",
+        reason: "Baked-in Stage 0 policy disables update network checks.",
+        stateFile: currentState,
+      };
+    }
+  }
+
+  if (offlineOnly) {
+    return {
+      ok: false,
+      code: "offline_disabled",
+      reason: "Offline-only mode is enabled.",
+      stateFile: currentState,
+    };
+  }
+
+  const revocationsUrl = policy?.revocationsUrl ?? signed.revocationsUrl ?? DEFAULT_REVOCATIONS_URL;
+  const timestampUrl = policy?.timestampUrl ?? signed.timestampUrl ?? defaultTimestampUrl(signed.app);
+  const feedUrl = policy?.feedUrl ?? signed.feedUrl ?? defaultSignedFeedManifestUrl(signed.app);
+  const trustAnchors = signed.trustAnchors ?? COMPILED_COLD_ROOT_KEYS;
+  const clockSkewToleranceMs = signed.clockSkewToleranceMs ?? CLOCK_SKEW_TOLERANCE_MS;
+  const fetchOpts = { fetchFn: signed.fetch, allowLoopbackHttp: signed.allowLoopbackHttp };
+
+  // Step 1: Fetch & verify pinned revocations.json FIRST; fail closed on HTTP 5xx / network / signature errors.
+  const revFetch = await fetchPinnedUpdateDocument(revocationsUrl, fetchOpts);
+  if (!revFetch.ok) {
+    return {
+      ok: false,
+      code: `revocations_${revFetch.code}`,
+      reason: revFetch.reason,
+      stateFile: currentState,
+    };
+  }
+
+  const revVerify = verifyRevocationList(revFetch.doc.json, {
+    trustAnchors,
+    minSequence: currentState.lastRevocationSequence > 0 ? currentState.lastRevocationSequence : undefined,
+    now,
+    clockSkewToleranceMs,
+  });
+  if (!revVerify.ok) {
+    return { ok: false, code: revVerify.code, reason: revVerify.reason, stateFile: currentState };
+  }
+
+  if (
+    revVerify.value.sequence === currentState.lastRevocationSequence &&
+    currentState.lastRevocationSha256 !== null &&
+    revFetch.doc.sha256 !== currentState.lastRevocationSha256
+  ) {
+    return {
+      ok: false,
+      code: "revocation_equivocation",
+      reason: `Conflicting revocations.json content observed at sequence ${revVerify.value.sequence}.`,
+      stateFile: currentState,
+    };
+  }
+
+  const revokedKeySet = new Set<string>(currentState.cachedRevokedKeyIds);
+  for (const entry of revVerify.value.revokedKeys) {
+    revokedKeySet.add(entry.keyId);
+  }
+
+  // Persist verified revocations IMMEDIATELY before evaluating timestamp or feed so revocations survive feed rejection!
+  currentState = {
+    ...currentState,
+    lastRevocationSequence: revVerify.value.sequence,
+    lastRevocationSha256: revFetch.doc.sha256,
+    cachedRevokedKeyIds: [...revokedKeySet].sort(),
+    cachedRevocationsVerifiedAt: now.toISOString(),
+  };
+  input.persistState(currentState);
+  signed.onRevocationsPersisted?.(currentState);
+
+  // Step 2: Fetch & verify pinned timestamp.json against trusted wall-clock `now` and `revokedKeyIds`.
+  const tsFetch = await fetchPinnedUpdateDocument(timestampUrl, fetchOpts);
+  if (!tsFetch.ok) {
+    return {
+      ok: false,
+      code: `timestamp_${tsFetch.code}`,
+      reason: tsFetch.reason,
+      stateFile: currentState,
+    };
+  }
+
+  const tsVerify = verifyUpdateTimestamp(tsFetch.doc.json, {
+    expectedApp: signed.app,
+    trustAnchors,
+    cachedRevokedKeyIds: revokedKeySet,
+    minTimestampSequence: currentState.lastTimestampSequence > 0 ? currentState.lastTimestampSequence : undefined,
+    now,
+    clockSkewToleranceMs,
+  });
+  if (!tsVerify.ok) {
+    return { ok: false, code: tsVerify.code, reason: tsVerify.reason, stateFile: currentState };
+  }
+
+  if (
+    tsVerify.value.timestampSequence === currentState.lastTimestampSequence &&
+    currentState.lastTimestampSha256 !== null &&
+    tsFetch.doc.sha256 !== currentState.lastTimestampSha256
+  ) {
+    return {
+      ok: false,
+      code: "timestamp_equivocation",
+      reason: `Conflicting timestamp.json content observed at sequence ${tsVerify.value.timestampSequence}.`,
+      stateFile: currentState,
+    };
+  }
+
+  if (
+    revVerify.value.sequence !== tsVerify.value.revocations.sequence ||
+    revFetch.doc.sizeBytes !== tsVerify.value.revocations.sizeBytes ||
+    revFetch.doc.sha256 !== tsVerify.value.revocations.sha256
+  ) {
+    return {
+      ok: false,
+      code: "timestamp_revocations_mismatch",
+      reason: `revocations.json (seq ${revVerify.value.sequence}, ${revFetch.doc.sizeBytes} bytes) does not match signed timestamp binding (seq ${tsVerify.value.revocations.sequence}, ${tsVerify.value.revocations.sizeBytes} bytes).`,
+      stateFile: currentState,
+    };
+  }
+
+  // Step 3: Fetch pinned minnex-update.json and bind exact raw bytes + sequence to timestamp.json.
+  const feedFetch = await fetchPinnedUpdateDocument(feedUrl, fetchOpts);
+  if (!feedFetch.ok) {
+    return {
+      ok: false,
+      code: `feed_${feedFetch.code}`,
+      reason: feedFetch.reason,
+      stateFile: currentState,
+    };
+  }
+
+  if (
+    feedFetch.doc.sizeBytes !== tsVerify.value.feed.sizeBytes ||
+    feedFetch.doc.sha256 !== tsVerify.value.feed.sha256
+  ) {
+    return {
+      ok: false,
+      code: "timestamp_feed_mismatch",
+      reason: `minnex-update.json bytes do not match signed timestamp feed digest/size binding.`,
+      stateFile: currentState,
+    };
+  }
+
+  const feedVerify = verifyFeed(feedFetch.doc.json, {
+    expectedApp: signed.app,
+    trustAnchors,
+    revocations: revVerify.value,
+    cachedRevokedKeyIds: revokedKeySet,
+    minFeedSequence: currentState.lastFeedSequence > 0 ? currentState.lastFeedSequence : undefined,
+    minRevocationSequence: currentState.lastRevocationSequence > 0 ? currentState.lastRevocationSequence : undefined,
+    now,
+    clockSkewToleranceMs,
+  });
+  if (!feedVerify.ok) {
+    return { ok: false, code: feedVerify.code, reason: feedVerify.reason, stateFile: currentState };
+  }
+
+  // Unwrap `verified.value.feed` consistently!
+  const verifiedFeed = feedVerify.value.feed;
+  if (verifiedFeed.feedSequence !== tsVerify.value.feed.sequence) {
+    return {
+      ok: false,
+      code: "timestamp_feed_sequence_mismatch",
+      reason: `Feed sequence ${verifiedFeed.feedSequence} disagrees with timestamp sequence binding ${tsVerify.value.feed.sequence}.`,
+      stateFile: currentState,
+    };
+  }
+
+  if (
+    verifiedFeed.feedSequence === currentState.lastFeedSequence &&
+    currentState.lastFeedSha256 !== null &&
+    feedFetch.doc.sha256 !== currentState.lastFeedSha256
+  ) {
+    return {
+      ok: false,
+      code: "feed_equivocation",
+      reason: `Conflicting minnex-update.json content observed at sequence ${verifiedFeed.feedSequence}.`,
+      stateFile: currentState,
+    };
+  }
+
+  const feedAdvanced = verifiedFeed.feedSequence > currentState.lastFeedSequence;
+  const capabilities = typeof signed.capabilities === "function" ? signed.capabilities() : signed.capabilities;
+  const remoteHost = typeof signed.remoteHost === "function" ? signed.remoteHost() : signed.remoteHost;
+  const plan = resolveEffectiveUpdatePlan(verifiedFeed, {
+    installedVersion: version,
+    installedWireProtocolVersion: signed.installedWireProtocolVersion,
+    channel,
+    target: signed.target,
+    installKind: signed.installKind,
+    packageName: signed.packageName,
+    capabilities,
+    rolledBackVersions: currentState.rolledBackVersions,
+    remoteHost,
+    macBundleReadOnly: signed.macBundleReadOnly,
+    offlineOnly,
+  });
+
+  const nextPausedSurfaces = mergePersistedPausedSurfaces(currentState.pausedSurfaces, plan, version, {
+    verifiedFeedSequenceAdvanced: feedAdvanced,
+  });
+
+  currentState = {
+    ...currentState,
+    lastCheckedAt: now.toISOString(),
+    initialCheckSent: true,
+    lastFeedSequence: verifiedFeed.feedSequence,
+    lastFeedSha256: feedFetch.doc.sha256,
+    lastTimestampSequence: tsVerify.value.timestampSequence,
+    lastTimestampSha256: tsFetch.doc.sha256,
+    pausedSurfaces: nextPausedSurfaces,
+  };
+  input.persistState(currentState);
+  signed.onPlanResolved?.(plan, verifiedFeed);
+
+  return {
+    ok: true,
+    feed: verifiedFeed,
+    timestamp: tsVerify.value,
+    revocations: revVerify.value,
+    plan,
+    stateFile: currentState,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// UpdateController (Unified Signed Trust Pipeline + 24h Budget + Artifact Verification)
+
+export interface UpdateCheckOptions {
+  /** True when triggered explicitly by user action rather than background polling. */
+  userInitiated?: boolean;
+  /** Explicitly authorizes downloading an update whose effectiveCategory is "migration" (autoInstallOnAppQuit remains false). */
+  approveMigrationDownload?: boolean;
+}
 
 export interface UpdateControllerOptions {
   updater: UpdaterLike;
@@ -591,6 +1205,18 @@ export interface UpdateControllerOptions {
   version: string;
   /** Where the settings are kept. */
   settingsFile: string;
+  /** Baked-in release policy (`minnex.update-policy/1`). Stage 0 guarantees zero network calls. */
+  policy?: UpdatePolicyDocument;
+  /** Unified signed update authorization options (mandatory in production). */
+  signed?: SignedUpdateControllerOptions;
+  /** Test-only escape hatch for legacy unsigned provider tests; forbidden in production. */
+  allowUnsignedProviderForTests?: boolean;
+  /** Optional custom resolver for locating the downloaded artifact file after updater.downloadUpdate(). */
+  resolveDownloadedArtifactPath?: (params: {
+    downloadResult: unknown;
+    downloadedFileFromEvent: string | null;
+    expectedArtifact: FeedArtifactEntry;
+  }) => string | null;
   log?: (line: string) => void;
   onState?: (state: UpdateState, settings: UpdateSettings) => void;
   intervalMs?: number;
@@ -608,12 +1234,71 @@ export interface UpdateControllerOptions {
   beforeInstall?: () => Promise<void>;
 }
 
+function defaultSupportForInstallKind(installKind: BinaryInstallKind): UpdateSupport {
+  if (installKind === "nsis" || installKind === "appimage" || installKind === "mac-zip") {
+    return { supported: true, installKind };
+  }
+  return { supported: false, installKind, reason: `Install kind "${installKind}" does not support self-update.` };
+}
+
+function artifactExtension(filename: string): string {
+  const lower = filename.toLowerCase();
+  for (const compound of [".pkg.tar.zst", ".tar.gz", ".tar.xz"]) {
+    if (lower.endsWith(compound)) return compound;
+  }
+  return path.extname(lower);
+}
+
+function locateDownloadedArtifactPath(params: {
+  downloadResult: unknown;
+  downloadedFileFromEvent: string | null;
+  expectedArtifact: FeedArtifactEntry;
+}): string | null {
+  const candidates: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && value.trim().length > 0 && !candidates.includes(value)) {
+      candidates.push(value);
+    }
+  };
+  push(params.downloadedFileFromEvent);
+  if (Array.isArray(params.downloadResult)) {
+    for (const item of params.downloadResult) push(item);
+  } else {
+    push(params.downloadResult);
+  }
+  if (candidates.length === 0) return null;
+
+  const expectedExt = artifactExtension(params.expectedArtifact.filename);
+  const nonMetadata = candidates.filter((file) => {
+    const lower = file.toLowerCase();
+    if (expectedExt !== ".blockmap" && lower.endsWith(".blockmap")) return false;
+    if (expectedExt !== ".yml" && expectedExt !== ".yaml" && (lower.endsWith(".yml") || lower.endsWith(".yaml"))) return false;
+    return true;
+  });
+  const pool = nonMetadata.length > 0 ? nonMetadata : candidates;
+
+  const exactMatch = pool.find((file) => path.basename(file) === params.expectedArtifact.filename && existsSync(file));
+  if (exactMatch) return exactMatch;
+
+  if (expectedExt.length > 0) {
+    const extMatch = pool.find((file) => file.toLowerCase().endsWith(expectedExt) && existsSync(file));
+    if (extMatch) return extMatch;
+  }
+
+  return pool.find((file) => existsSync(file)) ?? null;
+}
+
 /**
- * Checks for updates on a 24-hour (+ [0, 30m] jitter) schedule. One check at a time.
- * Respects Offline-only mode and persists `minnex.updates/2` state cleanly.
+ * Unified signed update controller enforcing:
+ * - Baked-in Stage 0 / Stage 1 policy (`stage: 0` guarantees zero network calls).
+ * - `autoInstallOnAppQuit = false` until signed authorization AND downloaded artifact SHA-256/SHA-512 verification pass.
+ * - Persisted 24-hour (+ [0, 30m] jitter) automatic check budget surviving restarts.
+ * - Re-verification on `handleBeforeQuit()` and `installNow()` before handing control to the installer.
  */
 export class UpdateController {
   private readonly options: UpdateControllerOptions;
+  private readonly effectivePolicy: UpdatePolicyDocument | null;
+  private readonly effectiveSigned: SignedUpdateControllerOptions | null;
   private readonly log: (line: string) => void;
   private current: UpdateSettings;
   private stateFile: UpdateSettingsV2;
@@ -623,9 +1308,30 @@ export class UpdateController {
   private running: Promise<UpdateState> | null = null;
   private started = false;
   private readyVersion: string | null = null;
+  private _lastPlan: ResolvedUpdatePlan | null = null;
+  private _lastFeed: UpdateFeedDocument | null = null;
+  private _verifiedPlan: Extract<ResolvedUpdatePlan, { action: "update_available" }> | null = null;
+  private _verifiedArtifactPath: string | null = null;
+  private lastDownloadedFileFromEvent: string | null = null;
   private rerun = false;
 
   constructor(options: UpdateControllerOptions) {
+    const rawPolicy = options.policy ?? options.signed?.policy;
+    this.effectivePolicy = rawPolicy !== undefined ? parseUpdatePolicy(rawPolicy) : null;
+    this.effectiveSigned = options.signed
+      ? {
+          ...options.signed,
+          ...(this.effectivePolicy ? { policy: this.effectivePolicy } : {}),
+        }
+      : null;
+
+    const isStage0 = this.effectivePolicy?.stage === 0;
+    if (!this.effectiveSigned && !isStage0 && options.allowUnsignedProviderForTests !== true) {
+      throw new Error(
+        "UpdateController requires signed update verification options (or Stage 0 policy). Unsigned update feeds are forbidden.",
+      );
+    }
+
     this.options = { ...options, feed: parseUpdateFeed(options.feed) };
     this.log = options.log ?? (() => {});
     this.offlineOnly = options.offlineOnly === true;
@@ -634,14 +1340,46 @@ export class UpdateController {
     this.currentState = this.isEffectivelyEnabled() ? { status: "idle" } : { status: "off" };
     const { updater } = options;
     updater.autoDownload = false;
-    updater.autoInstallOnAppQuit = this.isEffectivelyEnabled();
+    // CRITICAL: autoInstallOnAppQuit MUST start false and remain false until all signed & artifact checks pass!
+    updater.autoInstallOnAppQuit = false;
     updater.allowDowngrade = false;
     updater.setFeedURL(this.options.feed);
     updater.on("error", (error) => this.log(`updater: ${error.message}`));
+    updater.on("update-downloaded", (info) => {
+      if (info && typeof info.downloadedFile === "string" && info.downloadedFile.length > 0) {
+        this.lastDownloadedFileFromEvent = info.downloadedFile;
+      }
+    });
+  }
+
+  private isStage0(): boolean {
+    return this.effectivePolicy?.stage === 0;
   }
 
   private isEffectivelyEnabled(): boolean {
-    return this.current.enabled && !this.offlineOnly;
+    return !this.isStage0() && this.current.enabled && !this.offlineOnly;
+  }
+
+  private canArmAutoInstallOnQuit(): boolean {
+    if (!this.isEffectivelyEnabled() || this.readyVersion === null) return false;
+    if (this.effectiveSigned) {
+      return (
+        this._verifiedPlan !== null &&
+        this._verifiedPlan.targetVersion === this.readyVersion &&
+        this._verifiedPlan.artifact !== null &&
+        this._verifiedArtifactPath !== null &&
+        !this._verifiedPlan.requiresMigrationSnapshot &&
+        this._verifiedPlan.autoInstallOnAppQuit === true
+      );
+    }
+    return this.options.allowUnsignedProviderForTests === true;
+  }
+
+  private clearReadyState(): void {
+    this.readyVersion = null;
+    this._verifiedPlan = null;
+    this._verifiedArtifactPath = null;
+    this.options.updater.autoInstallOnAppQuit = false;
   }
 
   get settings(): UpdateSettings {
@@ -656,11 +1394,52 @@ export class UpdateController {
     return this.offlineOnly;
   }
 
-  /** Starts the schedule: a first check soon after the app starts, then every 24 hours + [0, 30m] jitter. */
+  get policy(): UpdatePolicyDocument | null {
+    return this.effectivePolicy ? { ...this.effectivePolicy } : null;
+  }
+
+  get persistedState(): UpdateSettingsV2 {
+    return {
+      ...this.stateFile,
+      cachedRevokedKeyIds: [...this.stateFile.cachedRevokedKeyIds],
+      rolledBackVersions: { ...this.stateFile.rolledBackVersions },
+      pausedSurfaces: this.stateFile.pausedSurfaces.map((p) => ({ ...p })),
+    };
+  }
+
+  get lastPlan(): ResolvedUpdatePlan | null {
+    return this._lastPlan;
+  }
+
+  get lastFeed(): UpdateFeedDocument | null {
+    return this._lastFeed;
+  }
+
+  get verifiedPlan(): Extract<ResolvedUpdatePlan, { action: "update_available" }> | null {
+    return this._verifiedPlan;
+  }
+
+  get verifiedArtifactPath(): string | null {
+    return this._verifiedArtifactPath;
+  }
+
+  /**
+   * Starts the automatic schedule while honoring the persisted 24-hour check budget across restarts.
+   * When baked-in Stage 0 policy is active, schedules nothing and makes zero network calls.
+   */
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.schedule(this.options.firstCheckDelayMs ?? UPDATE_FIRST_CHECK_DELAY_MS);
+    if (this.isStage0()) {
+      this.options.updater.autoInstallOnAppQuit = false;
+      this.log("Stage 0 update policy active; automatic polling is disabled (0 network calls).");
+      return;
+    }
+    if (!this.isEffectivelyEnabled()) {
+      this.options.updater.autoInstallOnAppQuit = false;
+      return;
+    }
+    this.schedule(this.initialDelayMs());
   }
 
   stop(): void {
@@ -672,13 +1451,14 @@ export class UpdateController {
   setOfflineOnly(offlineOnly: boolean): void {
     if (offlineOnly === this.offlineOnly) return;
     this.offlineOnly = offlineOnly;
-    this.options.updater.autoInstallOnAppQuit = this.isEffectivelyEnabled();
-    if (offlineOnly) {
+    if (offlineOnly || this.isStage0()) {
+      this.options.updater.autoInstallOnAppQuit = false;
       if (this.timer !== null) (this.options.clearTimer ?? clearTimeout)(this.timer as never);
       this.timer = null;
       this.log("Offline-only mode is on; update polling is disabled.");
       this.setState({ status: "off" });
     } else if (this.current.enabled) {
+      this.options.updater.autoInstallOnAppQuit = this.canArmAutoInstallOnQuit();
       this.setState(this.readyVersion ? { status: "ready", version: this.readyVersion } : { status: "idle" });
       if (this.started) this.schedule(0);
     }
@@ -689,12 +1469,13 @@ export class UpdateController {
     this.current = { ...this.current, enabled };
     this.save();
     this.log(`Updates are ${enabled ? "on" : "off"}.`);
-    this.options.updater.autoInstallOnAppQuit = this.isEffectivelyEnabled();
     if (!this.isEffectivelyEnabled()) {
+      this.options.updater.autoInstallOnAppQuit = false;
       if (this.timer !== null) (this.options.clearTimer ?? clearTimeout)(this.timer as never);
       this.timer = null;
       this.setState({ status: "off" });
     } else {
+      this.options.updater.autoInstallOnAppQuit = this.canArmAutoInstallOnQuit();
       this.setState(this.readyVersion ? { status: "ready", version: this.readyVersion } : { status: "idle" });
       if (this.started) this.schedule(0);
     }
@@ -706,8 +1487,7 @@ export class UpdateController {
     this.save();
     this.log(`The update channel is ${channel}.`);
     if (channel === "latest" && this.readyVersion !== null && channelOfVersion(this.readyVersion) === "beta") {
-      this.readyVersion = null;
-      this.options.updater.autoInstallOnAppQuit = false;
+      this.clearReadyState();
       if (this.currentState.status === "ready") this.setState({ status: "idle" });
     }
     this.options.onState?.(this.currentState, this.settings);
@@ -716,12 +1496,12 @@ export class UpdateController {
     else this.schedule(0);
   }
 
-  /** One check now. Does nothing while updates are off or Offline-only mode is active. */
-  checkNow(): Promise<UpdateState> {
+  /** One check now. Does nothing while Stage 0, updates-off, or Offline-only mode is active. */
+  checkNow(checkOptions: UpdateCheckOptions = {}): Promise<UpdateState> {
     if (!this.isEffectivelyEnabled()) return Promise.resolve(this.currentState);
     if (this.running) return this.running;
     if (this.currentState.status === "ready") return Promise.resolve(this.currentState);
-    this.running = this.check().finally(() => {
+    this.running = this.check(checkOptions).finally(() => {
       this.running = null;
       if (this.rerun) {
         this.rerun = false;
@@ -731,26 +1511,288 @@ export class UpdateController {
     return this.running;
   }
 
-  /** Quits the app, runs the installer of a downloaded update and starts the app again. */
+  /**
+   * Final safety gate invoked on normal app quit (`before-quit`).
+   * Re-verifies the authorized plan, rejects implicit installation of migrations, and re-verifies
+   * the staged artifact digest right before handoff. Disarms `autoInstallOnAppQuit` on any failure.
+   */
+  handleBeforeQuit(): { allowAutoInstall: boolean; reason?: string } {
+    if (!this.isEffectivelyEnabled() || this.currentState.status !== "ready" || this.readyVersion === null) {
+      this.options.updater.autoInstallOnAppQuit = false;
+      return { allowAutoInstall: false, reason: "no_ready_update" };
+    }
+    if (this.effectiveSigned) {
+      if (
+        !this._verifiedPlan ||
+        this._verifiedPlan.targetVersion !== this.readyVersion ||
+        !this._verifiedPlan.artifact ||
+        !this._verifiedArtifactPath
+      ) {
+        this.clearReadyState();
+        this.setState({
+          status: "error",
+          message: "missing_verified_plan_or_artifact",
+          checkedAt: (this.options.now ?? (() => new Date()))().toISOString(),
+        });
+        return { allowAutoInstall: false, reason: "missing_verified_plan_or_artifact" };
+      }
+      if (this._verifiedPlan.requiresMigrationSnapshot || !this._verifiedPlan.autoInstallOnAppQuit) {
+        this.options.updater.autoInstallOnAppQuit = false;
+        return { allowAutoInstall: false, reason: "migration_or_manual_requires_explicit_install" };
+      }
+      const recheck = verifyDownloadedArtifact(this._verifiedArtifactPath, this._verifiedPlan.artifact);
+      if (!recheck.ok) {
+        this.log(`Before-quit artifact re-verification failed: ${recheck.reason}`);
+        this.clearReadyState();
+        this.setState({
+          status: "error",
+          message: `artifact_reverify_failed: ${recheck.reason}`,
+          checkedAt: (this.options.now ?? (() => new Date()))().toISOString(),
+        });
+        return { allowAutoInstall: false, reason: "artifact_reverify_failed" };
+      }
+      this.options.updater.autoInstallOnAppQuit = true;
+      return { allowAutoInstall: true };
+    }
+    this.options.updater.autoInstallOnAppQuit = true;
+    return { allowAutoInstall: true };
+  }
+
+  /** Quits the app, runs the installer of a verified downloaded update, and starts the app again. */
   async installNow(): Promise<boolean> {
-    if (this.currentState.status !== "ready" || !this.isEffectivelyEnabled()) return false;
+    if (this.currentState.status !== "ready" || !this.isEffectivelyEnabled() || this.readyVersion === null) {
+      this.options.updater.autoInstallOnAppQuit = false;
+      return false;
+    }
+    if (this.effectiveSigned) {
+      if (
+        !this._verifiedPlan ||
+        this._verifiedPlan.targetVersion !== this.readyVersion ||
+        !this._verifiedPlan.artifact ||
+        !this._verifiedArtifactPath
+      ) {
+        this.log("Refusing installNow(): missing verified signed update plan or artifact path.");
+        this.clearReadyState();
+        this.setState({
+          status: "error",
+          message: "missing_verified_plan_or_artifact",
+          checkedAt: (this.options.now ?? (() => new Date()))().toISOString(),
+        });
+        return false;
+      }
+      const recheck = verifyDownloadedArtifact(this._verifiedArtifactPath, this._verifiedPlan.artifact);
+      if (!recheck.ok) {
+        this.log(`Refusing installNow(): staged artifact re-verification failed: ${recheck.reason}`);
+        this.clearReadyState();
+        this.setState({
+          status: "error",
+          message: `artifact_reverify_failed: ${recheck.reason}`,
+          checkedAt: (this.options.now ?? (() => new Date()))().toISOString(),
+        });
+        return false;
+      }
+      if (this._verifiedPlan.requiresPrevBinaryRetention || this._verifiedPlan.requiresMigrationSnapshot) {
+        await this.effectiveSigned.beforeMigrationInstall?.(this._verifiedPlan);
+      }
+    }
     this.log(`Restarting to install update ${this.currentState.version}.`);
     await this.options.beforeInstall?.();
     this.options.updater.quitAndInstall(true, true);
     return true;
   }
 
-  private nextIntervalMs(): number {
-    const base = this.options.intervalMs ?? UPDATE_INTERVAL_MS;
+  private randomJitterMs(): number {
     const jitterMax = this.options.jitterMaxMs ?? UPDATE_JITTER_MAX_MS;
-    if (jitterMax <= 0) return base;
+    if (jitterMax <= 0) return 0;
     const r = Math.min(0.9999999, Math.max(0, (this.options.random ?? Math.random)()));
-    return base + Math.floor(r * jitterMax);
+    return Math.floor(r * jitterMax);
   }
 
-  private async check(): Promise<UpdateState> {
+  private initialDelayMs(): number {
+    const intervalMs = this.options.intervalMs ?? UPDATE_INTERVAL_MS;
+    const firstCheckDelayMs = this.options.firstCheckDelayMs ?? UPDATE_FIRST_CHECK_DELAY_MS;
+    if (this.stateFile.lastCheckedAt) {
+      const lastMs = Date.parse(this.stateFile.lastCheckedAt);
+      const nowMs = (this.options.now ?? (() => new Date()))().getTime();
+      if (Number.isFinite(lastMs)) {
+        const elapsed = nowMs - lastMs;
+        if (elapsed >= 0 && elapsed < intervalMs) {
+          return intervalMs - elapsed + this.randomJitterMs();
+        }
+      }
+    }
+    return firstCheckDelayMs;
+  }
+
+  private nextIntervalMs(): number {
+    const base = this.options.intervalMs ?? UPDATE_INTERVAL_MS;
+    return base + this.randomJitterMs();
+  }
+
+  private async check(checkOptions: UpdateCheckOptions): Promise<UpdateState> {
     const { updater } = this.options;
+    const now = (this.options.now ?? (() => new Date()))();
+    updater.autoInstallOnAppQuit = false;
     this.setState({ status: "checking" });
+
+    if (this.effectiveSigned) {
+      return this.checkSigned(this.effectiveSigned, checkOptions, now);
+    }
+    return this.checkLegacyUnsignedForTests(now);
+  }
+
+  private async checkSigned(
+    signed: SignedUpdateControllerOptions,
+    checkOptions: UpdateCheckOptions,
+    now: Date,
+  ): Promise<UpdateState> {
+    const { updater } = this.options;
+    try {
+      const auth = await authorizeSignedDesktopUpdate({
+        version: this.options.version,
+        channel: this.current.channel,
+        offlineOnly: this.offlineOnly,
+        stateFile: this.stateFile,
+        persistState: (next) => {
+          this.stateFile = next;
+          this.save();
+        },
+        signed,
+        now,
+      });
+      this.stateFile = auth.stateFile;
+
+      if (!this.isEffectivelyEnabled()) {
+        updater.autoInstallOnAppQuit = false;
+        return this.currentState;
+      }
+
+      if (!auth.ok) {
+        this.clearReadyState();
+        const message = `${auth.code}: ${auth.reason}`;
+        this.log(`Signed update check failed: ${message}`);
+        return this.setState({ status: "error", message, checkedAt: now.toISOString() });
+      }
+
+      this._lastPlan = auth.plan;
+      this._lastFeed = auth.feed;
+
+      if (auth.plan.action !== "update_available") {
+        this.log(`Signed update check resolved: ${auth.plan.action}.`);
+        updater.autoInstallOnAppQuit = false;
+        return this.setState({ status: "idle", checkedAt: now.toISOString() });
+      }
+
+      const plan = auth.plan;
+      const support = signed.support ?? defaultSupportForInstallKind(signed.installKind);
+      if (!support.supported) {
+        this.log(`Update ${plan.targetVersion} available, but self-update is unsupported (${support.reason ?? "manual"}).`);
+        updater.autoInstallOnAppQuit = false;
+        return this.setState({ status: "idle", checkedAt: now.toISOString() });
+      }
+
+      const downloadableCategory =
+        plan.effectiveCategory === "recommended" ||
+        plan.effectiveCategory === "security" ||
+        (plan.effectiveCategory === "migration" &&
+          (checkOptions.approveMigrationDownload === true || checkOptions.userInitiated === true));
+
+      if (!downloadableCategory) {
+        this.log(
+          `Signed update ${plan.targetVersion} (${plan.effectiveCategory}) awaits user action; not auto-downloading.`,
+        );
+        updater.autoInstallOnAppQuit = false;
+        return this.setState({ status: "idle", checkedAt: now.toISOString() });
+      }
+
+      if (plan.artifact === null) {
+        this.clearReadyState();
+        const message = `missing_signed_artifact: No signed artifact declared for ${signed.target}:${signed.installKind}.`;
+        this.log(message);
+        return this.setState({ status: "error", message, checkedAt: now.toISOString() });
+      }
+
+      // Query provider and require exact version parity with the signed plan before downloading.
+      updater.allowPrerelease = channelOfVersion(plan.targetVersion) === "beta";
+      updater.autoInstallOnAppQuit = false;
+      const providerResult = await updater.checkForUpdates();
+      if (!this.isEffectivelyEnabled()) {
+        updater.autoInstallOnAppQuit = false;
+        return this.currentState;
+      }
+
+      const providerVersion = providerResult?.updateInfo?.version;
+      if (!providerResult?.isUpdateAvailable || providerVersion !== plan.targetVersion) {
+        this.clearReadyState();
+        const message = `provider_version_mismatch: Provider offered "${String(providerVersion ?? "none")}", expected signed plan version "${plan.targetVersion}".`;
+        this.log(message);
+        return this.setState({ status: "error", message, checkedAt: now.toISOString() });
+      }
+
+      this.log(`Signed update ${plan.targetVersion} (${plan.effectiveCategory}) authorized; downloading.`);
+      this.setState({ status: "downloading", version: plan.targetVersion });
+      // Keep autoInstallOnAppQuit strictly FALSE during download!
+      updater.autoInstallOnAppQuit = false;
+      this.lastDownloadedFileFromEvent = null;
+
+      const downloadResult = await updater.downloadUpdate();
+      if (!this.isEffectivelyEnabled()) {
+        updater.autoInstallOnAppQuit = false;
+        return this.currentState;
+      }
+
+      const stagedPath = this.options.resolveDownloadedArtifactPath
+        ? this.options.resolveDownloadedArtifactPath({
+            downloadResult,
+            downloadedFileFromEvent: this.lastDownloadedFileFromEvent,
+            expectedArtifact: plan.artifact,
+          })
+        : locateDownloadedArtifactPath({
+            downloadResult,
+            downloadedFileFromEvent: this.lastDownloadedFileFromEvent,
+            expectedArtifact: plan.artifact,
+          });
+
+      if (!stagedPath) {
+        this.clearReadyState();
+        const message = `missing_staged_artifact: Could not locate staged download for ${plan.artifact.filename}.`;
+        this.log(message);
+        return this.setState({ status: "error", message, checkedAt: now.toISOString() });
+      }
+
+      const verifiedArtifact = verifyDownloadedArtifact(stagedPath, plan.artifact);
+      if (!verifiedArtifact.ok) {
+        this.clearReadyState();
+        const message = `artifact_verification_failed: ${verifiedArtifact.reason}`;
+        this.log(message);
+        return this.setState({ status: "error", message, checkedAt: now.toISOString() });
+      }
+
+      if (!this.isEffectivelyEnabled()) {
+        this.clearReadyState();
+        return this.currentState;
+      }
+
+      // All trust & digest checks passed! Arm autoInstallOnAppQuit ONLY when plan permits (never for migrations).
+      this.readyVersion = plan.targetVersion;
+      this._verifiedPlan = plan;
+      this._verifiedArtifactPath = stagedPath;
+      updater.autoInstallOnAppQuit = plan.requiresMigrationSnapshot ? false : plan.autoInstallOnAppQuit;
+      this.log(
+        `Update ${plan.targetVersion} verified (${plan.artifact.filename}); autoInstallOnAppQuit=${String(updater.autoInstallOnAppQuit)}.`,
+      );
+      return this.setState({ status: "ready", version: plan.targetVersion });
+    } catch (error) {
+      this.clearReadyState();
+      const message = error instanceof Error ? (error.message.split("\n")[0] ?? "") : String(error);
+      this.log(`The signed update check failed: ${message}`);
+      if (!this.isEffectivelyEnabled()) return this.currentState;
+      return this.setState({ status: "error", message, checkedAt: now.toISOString() });
+    }
+  }
+
+  private async checkLegacyUnsignedForTests(now: Date): Promise<UpdateState> {
+    const { updater } = this.options;
     try {
       const passes = this.current.channel === "beta" ? [false, true] : [false];
       for (const allowPrerelease of passes) {
@@ -763,29 +1805,40 @@ export class UpdateController {
           this.log(`The stable pass failed (${error instanceof Error ? error.message : String(error)}); looking at the release candidates.`);
           continue;
         }
-        if (!this.isEffectivelyEnabled()) return this.currentState;
+        if (!this.isEffectivelyEnabled()) {
+          updater.autoInstallOnAppQuit = false;
+          return this.currentState;
+        }
         if (result?.isUpdateAvailable) {
           const version = result.updateInfo.version;
           this.log(`Update ${version} found${allowPrerelease ? " (release candidate)" : ""}; downloading.`);
           this.setState({ status: "downloading", version });
-          updater.autoInstallOnAppQuit = true;
+          updater.autoInstallOnAppQuit = false;
           await updater.downloadUpdate();
-          if (!this.isEffectivelyEnabled()) return this.currentState;
+          if (!this.isEffectivelyEnabled()) {
+            updater.autoInstallOnAppQuit = false;
+            return this.currentState;
+          }
           this.log(`Update ${version} is downloaded; it installs when the app quits.`);
           this.readyVersion = version;
+          updater.autoInstallOnAppQuit = true;
+          this.stateFile = { ...this.stateFile, lastCheckedAt: now.toISOString(), initialCheckSent: true };
+          this.save();
           return this.setState({ status: "ready", version });
         }
       }
       this.log("No update found.");
       if (!this.isEffectivelyEnabled()) return this.currentState;
-      const checkedAt = (this.options.now ?? (() => new Date()))().toISOString();
+      const checkedAt = now.toISOString();
       this.stateFile = { ...this.stateFile, lastCheckedAt: checkedAt, initialCheckSent: true };
+      this.save();
       return this.setState({ status: "idle", checkedAt });
     } catch (error) {
+      updater.autoInstallOnAppQuit = false;
       const message = error instanceof Error ? (error.message.split("\n")[0] ?? "") : String(error);
       this.log(`The update check failed: ${message}`);
       if (!this.isEffectivelyEnabled()) return this.currentState;
-      return this.setState({ status: "error", message, checkedAt: (this.options.now ?? (() => new Date()))().toISOString() });
+      return this.setState({ status: "error", message, checkedAt: now.toISOString() });
     }
   }
 

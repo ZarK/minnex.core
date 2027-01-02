@@ -106,6 +106,7 @@ export type {
   SnapshotManifest,
   SnapshotManifestFile,
   SnapshotMode,
+  SnapshotPreMigrationInventory,
   SnapshotSqliteMeta,
 } from "./migration-journal.js";
 export {
@@ -117,7 +118,9 @@ export {
   DEFAULT_MAX_COMMITTED_SNAPSHOT_AGE_DAYS,
   DEFAULT_MAX_RETAINED_COMMITTED_SNAPSHOTS,
   DEFAULT_PROGRESS_INTERVAL_MS,
+  DEFAULT_RESTORE_HEADROOM_BYTES,
   DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+  DEFAULT_SQLITE_FULL_QUICK_CHECK_THRESHOLD_BYTES,
   DEFAULT_STREAMING_CHUNK_BYTES,
   FAILPOINT_BARRIERS,
   MigrationCancelledError,

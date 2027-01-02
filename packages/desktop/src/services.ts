@@ -11,6 +11,7 @@ import type { DesktopTarget } from "./builder.js";
 import { isInsideDirectory } from "./home.js";
 import { verifyFeed } from "./update-crypto.js";
 import type { ColdRootTrustAnchor } from "./update-keys.js";
+import type { RolledBackVersionRecord, SecurityScope } from "./update-schemas.js";
 import { resolveEffectiveUpdatePlan } from "./updates.js";
 
 /**
@@ -1097,14 +1098,20 @@ export function servicesAction(argv: readonly string[]): "install" | "uninstall"
 export interface OutOfBandNodeUpdateOptions extends ServicesFolderOptions {
   /** Signed `minnex.update-feed/1` document for `app: "node"`. */
   signedFeed: unknown;
-  /** Optional signed `minnex.key-revocation/1` ledger. */
-  revocations?: unknown;
+  /** REQUIRED signed `minnex.key-revocation/1` ledger verified against Cold Root trust anchors. */
+  revocations: unknown;
+  /** Additional cached revoked key IDs from prior verified checks. */
+  cachedRevokedKeyIds?: ReadonlySet<string>;
   /** Cold Root trust anchors used for mandatory dual Ed25519 + ML-DSA-65 verification. */
   trustAnchors?: readonly ColdRootTrustAnchor[];
+  /** Trusted wall-clock current time for cert/feed/revocation validity checks (defaults to new Date()). */
+  now?: Date | string;
   /** Anti-rollback floor for feedSequence. */
   minFeedSequence?: number;
   /** Anti-rollback floor for revocations.sequence. */
   minRevocationSequence?: number;
+  /** Previously rolled-back versions to suppress re-application while preserving security pauses. */
+  rolledBackVersions?: Readonly<Record<string, RolledBackVersionRecord>>;
   /** Target platform RID (e.g. "osx-arm64", "win-x64", "linux-x64"). Defaults to serviceTarget(). */
   target?: DesktopTarget;
   /** Whether Node network/paired surface is active (defaults to true for installed Node). */
@@ -1120,16 +1127,30 @@ export interface OutOfBandNodeUpdateOptions extends ServicesFolderOptions {
 }
 
 export type OutOfBandNodeUpdateResult =
-  | { status: "skipped"; reason: string; installedVersion: string | null }
-  | { status: "rejected"; code: string; reason: string }
+  | {
+      status: "skipped";
+      reason: string;
+      installedVersion: string | null;
+      pauseSurfaces?: SecurityScope[];
+      advisoryId?: string | null;
+      securityRequiredVersion?: string | null;
+    }
+  | {
+      status: "rejected";
+      code: string;
+      reason: string;
+      pauseSurfaces?: SecurityScope[];
+      advisoryId?: string | null;
+      securityRequiredVersion?: string | null;
+    }
   | { status: "updated"; fromVersion: string; toVersion: string; prevPath: string | null; files: number };
 
 /**
  * Out-of-band verified `Minnex.Node` security hot-swap (Spec §4.1):
- * 1. Verifies BOTH Ed25519 AND ML-DSA-65 signatures on `minnex-update.json` (and `revocations.json`)
- *    against Cold Root trust anchors.
- * 2. Resolves effective urgency for the installed Node version and proceeds ONLY when a newer
- *    `security` release applies.
+ * 1. Requires a verified `revocations.json` ledger and wall-clock `now`, then verifies BOTH Ed25519 AND ML-DSA-65
+ *    signatures on `minnex-update.json` and `revocations.json` against Cold Root trust anchors.
+ * 2. Resolves effective urgency for the installed Node version (respecting `rolledBackVersions`) and proceeds ONLY
+ *    when a newer `security` release applies; always returns `pauseSurfaces` on skipped/manual/rejected outcomes.
  * 3. Downloads the `.tar.gz` archive, verifies exact SHA-256 against the signed feed artifact entry,
  *    unpacks symlink-free into `<services>/node.staging`, drains any running copy via `POST /v1/drain`,
  *    atomically swaps into `<services>/node` while retaining `<services>/node.prev`, and rolls back on failure.
@@ -1147,13 +1168,22 @@ export async function applyOutOfBandNodeSecurityUpdate(
   if (!installedVersion) {
     return { status: "skipped", reason: "Minnex.Node is not installed in the services folder.", installedVersion: null };
   }
+  if (options.revocations === undefined || options.revocations === null) {
+    return {
+      status: "rejected",
+      code: "missing_revocations",
+      reason: "A verified key revocation ledger is required before authorizing out-of-band Node updates.",
+    };
+  }
 
   const verified = verifyFeed(options.signedFeed, {
     expectedApp: "node",
     trustAnchors: options.trustAnchors,
     revocations: options.revocations,
+    cachedRevokedKeyIds: options.cachedRevokedKeyIds,
     minFeedSequence: options.minFeedSequence,
     minRevocationSequence: options.minRevocationSequence,
+    now: options.now ?? new Date(),
   });
   if (!verified.ok) {
     return { status: "rejected", code: verified.code, reason: verified.reason };
@@ -1166,16 +1196,42 @@ export async function applyOutOfBandNodeSecurityUpdate(
     target,
     installKind: "standalone-tarball",
     capabilities: { nodePairedOrListening: options.nodePairedOrListening ?? true },
+    rolledBackVersions: options.rolledBackVersions,
   });
 
+  const pauseMeta =
+    plan.action === "update_available" ||
+    plan.action === "suppressed_rolled_back" ||
+    plan.action === "deferred_for_host"
+      ? {
+          pauseSurfaces: plan.pauseSurfaces,
+          advisoryId: plan.advisoryId,
+          securityRequiredVersion: plan.securityRequiredVersion,
+        }
+      : { pauseSurfaces: [] as SecurityScope[], advisoryId: null, securityRequiredVersion: null };
+
   if (plan.action !== "update_available") {
-    return { status: "skipped", reason: `No update required (${plan.action}).`, installedVersion };
+    return {
+      status: "skipped",
+      reason: `No update required (${plan.action}).`,
+      installedVersion,
+      ...pauseMeta,
+    };
   }
   if (plan.effectiveCategory !== "security") {
     return {
       status: "skipped",
       reason: `Node update ${plan.targetVersion} is category "${plan.effectiveCategory}", not an active security update.`,
       installedVersion,
+      ...pauseMeta,
+    };
+  }
+  if (plan.requiresMigrationSnapshot || plan.requireUserConfirmBeforeInstall) {
+    return {
+      status: "skipped",
+      reason: `Node security update ${plan.targetVersion} requires a migration snapshot or explicit user confirmation; skipping automatic hot-swap.`,
+      installedVersion,
+      ...pauseMeta,
     };
   }
   if (!plan.artifact) {
@@ -1183,6 +1239,7 @@ export async function applyOutOfBandNodeSecurityUpdate(
       status: "rejected",
       code: "missing_artifact",
       reason: `Signed Node feed has no artifact for ${target}:standalone-tarball.`,
+      ...pauseMeta,
     };
   }
 
@@ -1192,6 +1249,7 @@ export async function applyOutOfBandNodeSecurityUpdate(
       status: "rejected",
       code: "artifact_size_mismatch",
       reason: `Downloaded Node archive size (${archiveBytes.length}) does not match signed feed (${plan.artifact.sizeBytes}).`,
+      ...pauseMeta,
     };
   }
   const actualSha = createHash("sha256").update(archiveBytes).digest("hex");
@@ -1200,6 +1258,7 @@ export async function applyOutOfBandNodeSecurityUpdate(
       status: "rejected",
       code: "artifact_sha256_mismatch",
       reason: `Downloaded Node archive SHA-256 (${actualSha}) does not match signed feed (${plan.artifact.sha256}).`,
+      ...pauseMeta,
     };
   }
 

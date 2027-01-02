@@ -35,6 +35,11 @@ export function defaultSignedFeedManifestUrl(app: string): string {
   return `${defaultUpdateFeedUrl(app)}/minnex-update.json`;
 }
 
+/** Builds the canonical signed TUF-style timestamp.json URL for a Minnex app id. */
+export function defaultTimestampUrl(app: string): string {
+  return `${defaultUpdateFeedUrl(app)}/timestamp.json`;
+}
+
 /**
  * Compiled Tier-1 Cold Root trust anchors.
  *

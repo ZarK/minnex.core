@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { assertSafeRelativePath } from "./storage-contract.js";
+import { assertSafeRelativePath, parseStorageContract, type StorageContract } from "./storage-contract.js";
 import { fsyncDirectory, writeJsonAtomic, type DurableFsOps } from "./write.js";
 
 export const MIGRATION_JOURNAL_FORMAT = "minnex.migration-journal/1" as const;
@@ -78,6 +78,13 @@ export interface SnapshotManifestFile {
   sqliteMeta?: SnapshotSqliteMeta | null;
 }
 
+export interface SnapshotPreMigrationInventory {
+  /** Sorted POSIX relative paths of all non-excluded regular files under dataDir before migration. */
+  files: string[];
+  /** Sorted POSIX relative paths of all non-excluded subdirectories under dataDir before migration. */
+  dirs: string[];
+}
+
 export interface SnapshotManifest {
   format: typeof SNAPSHOT_MANIFEST_FORMAT;
   app: string;
@@ -87,6 +94,10 @@ export interface SnapshotManifest {
   mode: SnapshotMode;
   totalBytes: number;
   files: SnapshotManifestFile[];
+  /** Storage contract active when the snapshot was taken, used for whole-state rollback inventory cleanup. */
+  contract?: StorageContract;
+  /** Full non-excluded file and directory inventory of dataDir at snapshot time for exact whole-state rollback. */
+  preMigrationInventory?: SnapshotPreMigrationInventory;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -120,7 +131,11 @@ const MANIFEST_ALLOWED_KEYS = new Set([
   "mode",
   "totalBytes",
   "files",
+  "contract",
+  "preMigrationInventory",
 ]);
+
+const INVENTORY_ALLOWED_KEYS = new Set(["files", "dirs"]);
 
 const MANIFEST_FILE_ALLOWED_KEYS = new Set([
   "relativePath",
@@ -363,6 +378,60 @@ export function parseSnapshotManifest(value: unknown, file: string = SNAPSHOT_MA
     files.push(fileEntry);
   }
 
+  let contract: StorageContract | undefined;
+  if (value.contract !== undefined) {
+    try {
+      contract = parseStorageContract(value.contract, `${file}.contract`);
+    } catch (error) {
+      throw invalid(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  let preMigrationInventory: SnapshotPreMigrationInventory | undefined;
+  if (value.preMigrationInventory !== undefined) {
+    if (!isPlainObject(value.preMigrationInventory)) {
+      throw invalid("preMigrationInventory must be an object");
+    }
+    for (const key of Object.keys(value.preMigrationInventory)) {
+      if (!INVENTORY_ALLOWED_KEYS.has(key)) {
+        throw invalid(`preMigrationInventory has unknown property "${key}"`);
+      }
+    }
+    if (!Array.isArray(value.preMigrationInventory.files)) {
+      throw invalid("preMigrationInventory.files must be an array");
+    }
+    if (!Array.isArray(value.preMigrationInventory.dirs)) {
+      throw invalid("preMigrationInventory.dirs must be an array");
+    }
+    const seenInvFiles = new Set<string>();
+    const invFiles: string[] = [];
+    for (let i = 0; i < value.preMigrationInventory.files.length; i++) {
+      const rel = assertSafeRelativePath(value.preMigrationInventory.files[i], `preMigrationInventory.files[${i}]`, invalid);
+      if (rel === ".backups" || rel.startsWith(".backups/")) {
+        throw invalid(`preMigrationInventory.files[${i}] must not live inside .backups/`);
+      }
+      if (seenInvFiles.has(rel)) {
+        throw invalid(`preMigrationInventory.files contains duplicate path "${rel}"`);
+      }
+      seenInvFiles.add(rel);
+      invFiles.push(rel);
+    }
+    const seenInvDirs = new Set<string>();
+    const invDirs: string[] = [];
+    for (let i = 0; i < value.preMigrationInventory.dirs.length; i++) {
+      const rel = assertSafeRelativePath(value.preMigrationInventory.dirs[i], `preMigrationInventory.dirs[${i}]`, invalid);
+      if (rel === ".backups" || rel.startsWith(".backups/")) {
+        throw invalid(`preMigrationInventory.dirs[${i}] must not live inside .backups/`);
+      }
+      if (seenInvDirs.has(rel)) {
+        throw invalid(`preMigrationInventory.dirs contains duplicate path "${rel}"`);
+      }
+      seenInvDirs.add(rel);
+      invDirs.push(rel);
+    }
+    preMigrationInventory = { files: invFiles, dirs: invDirs };
+  }
+
   return {
     format: SNAPSHOT_MANIFEST_FORMAT,
     app,
@@ -372,6 +441,8 @@ export function parseSnapshotManifest(value: unknown, file: string = SNAPSHOT_MA
     mode: value.mode as SnapshotMode,
     totalBytes: value.totalBytes,
     files,
+    ...(contract !== undefined ? { contract } : {}),
+    ...(preMigrationInventory !== undefined ? { preMigrationInventory } : {}),
   };
 }
 

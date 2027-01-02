@@ -11,13 +11,22 @@ import { pinServices, serviceTarget, servicesStatus, stageServices } from "./ser
 import { runSmoke } from "./smoke-run.js";
 import {
   clearOpServiceAccountToken,
+  mintTimestampCertificate,
   provisionUpdateKeys,
   revokeSigningKey,
   signReleaseFeed,
   storeOpServiceAccountToken,
+  type ReleaseProvenanceVerifier,
 } from "./update-signing-custody.js";
 import type { ColdRootTrustAnchor } from "./update-keys.js";
-import type { KeyRevocationList, ReleaseSigningCert, RevocationReason, UpdateFeedDocumentUnsigned } from "./update-schemas.js";
+import type {
+  KeyRevocationList,
+  ReleaseSigningCert,
+  RevocationReason,
+  UpdateFeedDocument,
+  UpdateFeedDocumentUnsigned,
+  UpdateTimestampDocument,
+} from "./update-schemas.js";
 import {
   assertReleaseVersion,
   extractRelease,
@@ -70,20 +79,31 @@ const USAGE = `Usage: minnex-desktop <command>
       The installed versions of each shared service and the apps that carry them (MINNEX_SERVICES_DIR is honoured).
   mac-keychain <setup|cleanup>
       Imports APPLE_CERT_P12_B64 into an ephemeral macOS Keychain for CI signing (setup) and deletes it afterwards (cleanup).
-  provision-update-keys --out <dir> [--root-key-id <id>] [--release-key-id <id>] [--passphrase <str>]
+  provision-update-keys --out <dir> [--root-key-id <id>] [--release-key-id <id>]
+      [--cold-passphrase-stdin] [--release-passphrase-stdin]
       Generates Tier 1 Cold Root and Tier 2 Release hybrid Ed25519 + ML-DSA-65 keypairs, encrypted Tier C offline
-      vaults, release-cert.json, revocations.json, and public root trust anchor JSON (never prints private keys).
-  store-op-token [--token <str>] [--clear]
-      Stores (or clears) OP_SERVICE_ACCOUNT_TOKEN in the OS-native credential store (macOS Keychain, Windows DPAPI,
-      or Linux 0600 XDG config) for Tier A unattended signing.
-  sign-release --unsigned <file> --out <file> [--manifest <releases/vX.Y.Z.json>] [--checksums <SHA256SUMS.txt>]
-      [--cert <release-cert.json>] [--trust-anchor <root-anchor.public.json>] [--min-seq <N>]
-      [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--passphrase <str>]
-      Dual-signs an unsigned update feed locally with Ed25519 + ML-DSA-65 via 3-tier anti-deadlock custody
-      (Tier A 1Password service account -> Tier B interactive desktop app fallback -> Tier C offline vault).
+      vaults with DISTINCT recovery passphrases (via stdin, env MINNEX_COLD_VAULT_PASSPHRASE /
+      MINNEX_RELEASE_VAULT_PASSPHRASE, or hidden TTY prompt), release-cert.json, revocations.json, and root anchor.
+  mint-timestamp-cert --issuer <root-key-id> [--timestamp-key-id <id>] [--out <dir>]
+      [--trust-anchor <root-anchor.public.json>] [--offline-vault <path>] [--passphrase-stdin]
+      [--timestamp-passphrase-stdin] [--vault <name>] [--item <name>] [--interactive]
+      Mints a delegated update-timestamp-signing certificate certified by Cold Root.
+  store-op-token [--token-stdin] [--allow-plaintext-file-fallback] [--clear]
+      Stores (or clears) OP_SERVICE_ACCOUNT_TOKEN in the OS-native credential store (macOS Keychain via stdin,
+      Windows DPAPI, or Linux libsecret via secret-tool) without ever passing secrets in argv.
+  sign-release --unsigned <file> --out <file> --manifest <releases/vX.Y.Z.json> --checksums <SHA256SUMS.txt>
+      --artifacts-dir <dir> --revocations <revocations.json> (--previous-feed <minnex-update.json> | --min-seq 1)
+      --repo <owner/repo> --commit <40-hex-sha> --tag <vX.Y.Z> --workflow <signer-workflow>
+      [--repo-dir <dir>] [--expected-tag-signer <identity>]
+      [--timestamp-out <timestamp.json>] [--previous-timestamp <timestamp.json>]
+      [--cert <release-cert.json>] [--timestamp-cert <timestamp-cert.json>] [--trust-anchor <root-anchor.public.json>]
+      [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--timestamp-offline-vault <path>]
+      [--passphrase-stdin]
+      Verifies provenance, recomputes artifact digests with 100% SHA256SUMS coverage, checks history continuity,
+      dual-signs minnex-update.json, and dual-signs sibling timestamp.json.
   revoke-signing-key --issuer <root-key-id> --revoke <key-id> --reason <scheduled_rotation|key_compromise|superseded>
       --out <file> [--previous <revocations.json>] [--trust-anchor <root-anchor.public.json>]
-      [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--passphrase <str>]
+      [--vault <name>] [--item <name>] [--interactive] [--offline-vault <path>] [--passphrase-stdin]
       Increments monotonic revocations.json sequence and dual-signs it with Cold Root keys.
   release-check --tag <vX.Y.Z> [--repo <dir>] [--base-ref <ref>] [--app-dir <dir>]
       Enforces release manifest schema, $asd-ste100 calm tone, storage-contract.json migration diff, and ABI diff.
@@ -121,6 +141,82 @@ function positionals(args: string[], valued: string[]): string[] {
 
 class UsageError extends Error {}
 
+const FORBIDDEN_SECRET_FLAGS = ["--token", "--passphrase", "--cold-passphrase", "--release-passphrase", "--timestamp-passphrase"];
+
+function assertNoForbiddenSecretFlags(args: readonly string[]): void {
+  for (const arg of args) {
+    const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+    if (FORBIDDEN_SECRET_FLAGS.includes(flagName)) {
+      throw new UsageError(
+        `Passing secrets via CLI argument "${flagName}" is forbidden (arguments leak via ps/shell history). Use --token-stdin / --passphrase-stdin / --cold-passphrase-stdin / --release-passphrase-stdin, environment variables, or an interactive TTY hidden prompt.`,
+      );
+    }
+  }
+}
+
+export interface CliIoOptions {
+  stdinText?: string;
+  env?: NodeJS.ProcessEnv;
+  promptHidden?: (prompt: string) => Promise<string>;
+  provenanceVerifier?: ReleaseProvenanceVerifier;
+}
+
+async function readStdinAll(io?: CliIoOptions): Promise<string> {
+  if (io?.stdinText !== undefined) return io.stdinText;
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function promptHiddenFromTty(prompt: string, io?: CliIoOptions): Promise<string> {
+  if (io?.promptHidden) return io.promptHidden(prompt);
+  if (!process.stdin.isTTY) {
+    throw new UsageError(`Cannot prompt interactively for "${prompt}" without a TTY; use --*-stdin or environment variable.`);
+  }
+  return new Promise<string>((resolve, reject) => {
+    const stdin = process.stdin;
+    process.stderr.write(prompt);
+    const prevRaw = stdin.isRaw;
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    let collected = "";
+    const cleanup = () => {
+      stdin.off("data", onData);
+      stdin.setRawMode?.(Boolean(prevRaw));
+      stdin.pause();
+    };
+    const onData = (buf: Buffer) => {
+      const text = buf.toString("utf8");
+      for (const ch of text) {
+        if (ch === "\r" || ch === "\n") {
+          cleanup();
+          process.stderr.write("\n");
+          resolve(collected);
+          return;
+        }
+        if (ch === "\u0003") {
+          cleanup();
+          process.stderr.write("\n");
+          reject(new Error("Cancelled."));
+          return;
+        }
+        if (ch === "\u007f" || ch === "\b") {
+          collected = collected.slice(0, -1);
+        } else {
+          collected += ch;
+        }
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
+function splitStdinLines(text: string): string[] {
+  return text.replace(/\r\n/g, "\n").split("\n").map((line) => line.replace(/\r$/, ""));
+}
+
 /** The Electron program of the installed electron package, without starting its download. */
 export function electronBinary(from: string): string {
   const dir = electronPackageDir(from);
@@ -131,11 +227,13 @@ export function electronBinary(from: string): string {
   return full;
 }
 
-export async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[], io?: CliIoOptions): Promise<number> {
   const [command, ...rest] = argv;
   let args = rest;
+  const env = io?.env ?? process.env;
   const out = (line: string) => process.stdout.write(`${line}\n`);
   try {
+    assertNoForbiddenSecretFlags(args);
     switch (command) {
       case "pack": {
         const rawFormats = flag(args, "--formats");
@@ -309,13 +407,33 @@ export async function main(argv: string[]): Promise<number> {
       case "provision-update-keys": {
         const outDir = flag(args, "--out");
         if (!outDir) throw new UsageError("provision-update-keys needs --out <dir>.");
-        const passphrase = flag(args, "--passphrase") ?? process.env.MINNEX_OFFLINE_VAULT_PASSPHRASE;
-        if (!passphrase) throw new UsageError("provision-update-keys needs --passphrase or MINNEX_OFFLINE_VAULT_PASSPHRASE.");
+        const coldFromStdin = args.includes("--cold-passphrase-stdin");
+        const releaseFromStdin = args.includes("--release-passphrase-stdin");
+        let coldPass = env.MINNEX_COLD_VAULT_PASSPHRASE;
+        let releasePass = env.MINNEX_RELEASE_VAULT_PASSPHRASE;
+        if (coldFromStdin || releaseFromStdin) {
+          const lines = splitStdinLines(await readStdinAll(io));
+          let idx = 0;
+          if (coldFromStdin) coldPass = lines[idx++];
+          if (releaseFromStdin) releasePass = lines[idx++];
+        }
+        if (!coldPass && (process.stdin.isTTY || io?.promptHidden)) {
+          coldPass = await promptHiddenFromTty("Cold Root vault recovery passphrase: ", io);
+        }
+        if (!releasePass && (process.stdin.isTTY || io?.promptHidden)) {
+          releasePass = await promptHiddenFromTty("Release Signing vault recovery passphrase (must differ): ", io);
+        }
+        if (!coldPass || !releasePass) {
+          throw new UsageError(
+            "provision-update-keys requires distinct Cold Root and Release Signing recovery passphrases via --cold-passphrase-stdin / --release-passphrase-stdin, MINNEX_COLD_VAULT_PASSPHRASE & MINNEX_RELEASE_VAULT_PASSPHRASE, or interactive TTY prompt.",
+          );
+        }
         const provisioned = provisionUpdateKeys({
           outDir: path.resolve(outDir),
           rootKeyId: flag(args, "--root-key-id"),
           releaseKeyId: flag(args, "--release-key-id"),
-          offlineVaultPassphrase: passphrase,
+          coldRootVaultPassphrase: coldPass,
+          releaseVaultPassphrase: releasePass,
           log: out,
         });
         out(`Public Cold Root anchor written to ${provisioned.files.publicAnchor}`);
@@ -323,63 +441,193 @@ export async function main(argv: string[]): Promise<number> {
         out(`Initial revocations ledger written to ${provisioned.files.revocations}`);
         return 0;
       }
+      case "mint-timestamp-cert": {
+        const issuerRootKeyId = flag(args, "--issuer");
+        if (!issuerRootKeyId) throw new UsageError("mint-timestamp-cert needs --issuer <root-key-id>.");
+        const outDir = flag(args, "--out");
+        const anchorFile = flag(args, "--trust-anchor");
+        let rootPass = env.MINNEX_COLD_VAULT_PASSPHRASE ?? env.MINNEX_OFFLINE_VAULT_PASSPHRASE;
+        let tsPass = env.MINNEX_TIMESTAMP_VAULT_PASSPHRASE;
+        const passFromStdin = args.includes("--passphrase-stdin");
+        const tsPassFromStdin = args.includes("--timestamp-passphrase-stdin");
+        if (passFromStdin || tsPassFromStdin) {
+          const lines = splitStdinLines(await readStdinAll(io));
+          let idx = 0;
+          if (passFromStdin) rootPass = lines[idx++];
+          if (tsPassFromStdin) tsPass = lines[idx++];
+        }
+        if (outDir && !tsPass && (process.stdin.isTTY || io?.promptHidden)) {
+          tsPass = await promptHiddenFromTty("Timestamp vault recovery passphrase: ", io);
+        }
+        const minted = await mintTimestampCertificate({
+          issuerRootKeyId,
+          timestampKeyId: flag(args, "--timestamp-key-id"),
+          outDir: outDir ? path.resolve(outDir) : undefined,
+          timestampVaultPassphrase: tsPass,
+          trustAnchors: anchorFile
+            ? ([JSON.parse(readFileSync(path.resolve(anchorFile), "utf8"))] as ColdRootTrustAnchor[])
+            : undefined,
+          custody: {
+            env,
+            vault: flag(args, "--vault"),
+            item: flag(args, "--item"),
+            interactive: args.includes("--interactive") ? true : undefined,
+            offlineVaultPath: flag(args, "--offline-vault"),
+            passphrase: rootPass,
+            log: out,
+          },
+          log: out,
+        });
+        out(`Minted timestamp cert ${minted.signingCert.keyId}${minted.files ? ` -> ${minted.files.timestampCert}` : ""}`);
+        return 0;
+      }
       case "store-op-token": {
         if (args.includes("--clear")) {
-          const removed = await clearOpServiceAccountToken();
+          const removed = await clearOpServiceAccountToken({ env });
           out(removed ? "Cleared OP_SERVICE_ACCOUNT_TOKEN from OS credential store." : "No stored OP_SERVICE_ACCOUNT_TOKEN found.");
           return 0;
         }
-        const token = flag(args, "--token") ?? process.env.OP_SERVICE_ACCOUNT_TOKEN;
-        if (!token) throw new UsageError("store-op-token needs --token <str>, OP_SERVICE_ACCOUNT_TOKEN, or --clear.");
-        const stored = await storeOpServiceAccountToken(token);
+        let token = env.OP_SERVICE_ACCOUNT_TOKEN;
+        if (args.includes("--token-stdin")) {
+          token = splitStdinLines(await readStdinAll(io))[0]?.trim();
+        } else if (!token && (process.stdin.isTTY || io?.promptHidden)) {
+          token = (await promptHiddenFromTty("OP_SERVICE_ACCOUNT_TOKEN: ", io)).trim();
+        }
+        if (!token) {
+          throw new UsageError(
+            "store-op-token needs --token-stdin, OP_SERVICE_ACCOUNT_TOKEN, interactive TTY prompt, or --clear.",
+          );
+        }
+        const stored = await storeOpServiceAccountToken(token, {
+          env,
+          allowPlaintextFileFallback: args.includes("--allow-plaintext-file-fallback"),
+        });
         out(`Stored OP_SERVICE_ACCOUNT_TOKEN at ${stored.location}`);
         return 0;
       }
       case "sign-release": {
         if (args.includes("--store-op-token")) {
-          const token = flag(args, "--token") ?? process.env.OP_SERVICE_ACCOUNT_TOKEN;
-          if (!token) throw new UsageError("sign-release --store-op-token needs OP_SERVICE_ACCOUNT_TOKEN or --token <str>.");
-          const stored = await storeOpServiceAccountToken(token);
+          let token = env.OP_SERVICE_ACCOUNT_TOKEN;
+          if (args.includes("--token-stdin")) {
+            token = splitStdinLines(await readStdinAll(io))[0]?.trim();
+          } else if (!token && (process.stdin.isTTY || io?.promptHidden)) {
+            token = (await promptHiddenFromTty("OP_SERVICE_ACCOUNT_TOKEN: ", io)).trim();
+          }
+          if (!token) {
+            throw new UsageError("sign-release --store-op-token needs --token-stdin or OP_SERVICE_ACCOUNT_TOKEN.");
+          }
+          const stored = await storeOpServiceAccountToken(token, {
+            env,
+            allowPlaintextFileFallback: args.includes("--allow-plaintext-file-fallback"),
+          });
           out(`Stored OP_SERVICE_ACCOUNT_TOKEN at ${stored.location}`);
           return 0;
         }
         const unsignedFile = flag(args, "--unsigned");
         const outFile = flag(args, "--out");
-        if (!unsignedFile || !outFile) throw new UsageError("sign-release needs --unsigned <file> --out <file>.");
-        const unsignedFeed = JSON.parse(readFileSync(path.resolve(unsignedFile), "utf8")) as Omit<
-          UpdateFeedDocumentUnsigned,
-          "signingCert"
-        > & { signingCert?: ReleaseSigningCert };
         const manifestFile = flag(args, "--manifest");
         const checksumsFile = flag(args, "--checksums");
-        const certFile = flag(args, "--cert");
-        const anchorFile = flag(args, "--trust-anchor");
+        const artifactsDir = flag(args, "--artifacts-dir");
+        const revocationsFile = flag(args, "--revocations");
+        const previousFeedFile = flag(args, "--previous-feed");
         const minSeqRaw = flag(args, "--min-seq");
+        const repo = flag(args, "--repo");
+        const commit = flag(args, "--commit");
+        const tag = flag(args, "--tag");
+        const workflow = flag(args, "--workflow");
+
+        if (!unsignedFile || !outFile) {
+          throw new UsageError("sign-release needs --unsigned <file> --out <file>.");
+        }
+        if (!manifestFile || !checksumsFile || !artifactsDir || !revocationsFile) {
+          throw new UsageError(
+            "sign-release requires --manifest <file>, --checksums <SHA256SUMS.txt>, --artifacts-dir <dir>, and --revocations <revocations.json>.",
+          );
+        }
+        if (!previousFeedFile && minSeqRaw === undefined) {
+          throw new UsageError("sign-release requires --previous-feed <minnex-update.json> (or --min-seq 1 for initial sequence 1).");
+        }
+        if (!repo || !commit || !tag || !workflow) {
+          throw new UsageError("sign-release requires provenance flags: --repo <owner/repo> --commit <sha> --tag <vX.Y.Z> --workflow <workflow>.");
+        }
+
         const minFeedSequence = minSeqRaw !== undefined ? Number(minSeqRaw) : undefined;
         if (minFeedSequence !== undefined && (!Number.isInteger(minFeedSequence) || minFeedSequence < 1)) {
           throw new UsageError("--min-seq must be a positive integer.");
         }
+
+        let passphrase = env.MINNEX_RELEASE_VAULT_PASSPHRASE ?? env.MINNEX_OFFLINE_VAULT_PASSPHRASE;
+        if (args.includes("--passphrase-stdin")) {
+          passphrase = splitStdinLines(await readStdinAll(io))[0];
+        } else if (flag(args, "--offline-vault") && !passphrase && (process.stdin.isTTY || io?.promptHidden)) {
+          passphrase = await promptHiddenFromTty("Release offline vault passphrase: ", io);
+        }
+
+        const unsignedFeed = JSON.parse(readFileSync(path.resolve(unsignedFile), "utf8")) as Omit<
+          UpdateFeedDocumentUnsigned,
+          "signingCert" | "feedSequence" | "expiresAt"
+        > & { feedSequence?: number; expiresAt?: string; signingCert?: ReleaseSigningCert };
+        const certFile = flag(args, "--cert");
+        const tsCertFile = flag(args, "--timestamp-cert");
+        const tsOfflineVault = flag(args, "--timestamp-offline-vault");
+        const prevTsFile = flag(args, "--previous-timestamp");
+        const prevTsDoc = prevTsFile
+          ? (JSON.parse(readFileSync(path.resolve(prevTsFile), "utf8")) as UpdateTimestampDocument)
+          : undefined;
+        const anchorFile = flag(args, "--trust-anchor");
         const trustAnchors = anchorFile
           ? ([JSON.parse(readFileSync(path.resolve(anchorFile), "utf8"))] as ColdRootTrustAnchor[])
           : undefined;
         const result = await signReleaseFeed({
           unsignedFeed,
-          expectedReleaseManifest: manifestFile ? JSON.parse(readFileSync(path.resolve(manifestFile), "utf8")) : undefined,
-          sha256SumsText: checksumsFile ? readFileSync(path.resolve(checksumsFile), "utf8") : undefined,
-          signingCert: certFile ? (JSON.parse(readFileSync(path.resolve(certFile), "utf8")) as ReleaseSigningCert) : undefined,
+          expectedReleaseManifest: JSON.parse(readFileSync(path.resolve(manifestFile), "utf8")),
+          sha256SumsText: readFileSync(path.resolve(checksumsFile), "utf8"),
+          artifactsDir: path.resolve(artifactsDir),
+          revocations: readFileSync(path.resolve(revocationsFile)),
+          previousFeed: previousFeedFile
+            ? (JSON.parse(readFileSync(path.resolve(previousFeedFile), "utf8")) as UpdateFeedDocument)
+            : null,
           minFeedSequence,
+          previousTimestampSequence: prevTsDoc?.timestampSequence,
+          provenance: {
+            repo,
+            commit,
+            tag,
+            workflow,
+            repoDir: flag(args, "--repo-dir"),
+            expectedTagSigner: flag(args, "--expected-tag-signer"),
+          },
+          provenanceVerifier: io?.provenanceVerifier,
+          signingCert: certFile ? (JSON.parse(readFileSync(path.resolve(certFile), "utf8")) as ReleaseSigningCert) : undefined,
+          timestampSigningCert: tsCertFile
+            ? (JSON.parse(readFileSync(path.resolve(tsCertFile), "utf8")) as ReleaseSigningCert)
+            : undefined,
           trustAnchors,
           outFile: path.resolve(outFile),
+          timestampOutFile: flag(args, "--timestamp-out") ? path.resolve(flag(args, "--timestamp-out")!) : undefined,
           custody: {
+            env,
             vault: flag(args, "--vault"),
             item: flag(args, "--item"),
             interactive: args.includes("--interactive") ? true : undefined,
             offlineVaultPath: flag(args, "--offline-vault"),
-            passphrase: flag(args, "--passphrase"),
+            passphrase,
             log: out,
           },
+          ...(tsOfflineVault
+            ? {
+                timestampCustody: {
+                  env,
+                  offlineVaultPath: tsOfflineVault,
+                  passphrase: env.MINNEX_TIMESTAMP_VAULT_PASSPHRASE ?? passphrase,
+                  log: out,
+                },
+              }
+            : {}),
         });
-        out(`Signed ${result.feed.app} feed sequence ${result.feed.feedSequence} via Tier ${result.tier} -> ${result.outFile}`);
+        out(
+          `Signed ${result.feed.app} feed sequence ${result.feed.feedSequence} via Tier ${result.tier} -> ${result.outFile} (timestamp -> ${result.timestampOutFile})`,
+        );
         return 0;
       }
       case "revoke-signing-key": {
@@ -389,6 +637,12 @@ export async function main(argv: string[]): Promise<number> {
         const outFile = flag(args, "--out");
         if (!issuerRootKeyId || !keyIdToRevoke || !reason || !outFile) {
           throw new UsageError("revoke-signing-key needs --issuer <root-key-id> --revoke <key-id> --reason <reason> --out <file>.");
+        }
+        let passphrase = env.MINNEX_COLD_VAULT_PASSPHRASE ?? env.MINNEX_OFFLINE_VAULT_PASSPHRASE;
+        if (args.includes("--passphrase-stdin")) {
+          passphrase = splitStdinLines(await readStdinAll(io))[0];
+        } else if (flag(args, "--offline-vault") && !passphrase && (process.stdin.isTTY || io?.promptHidden)) {
+          passphrase = await promptHiddenFromTty("Cold Root offline vault passphrase: ", io);
         }
         const prevFile = flag(args, "--previous");
         const anchorFile = flag(args, "--trust-anchor");
@@ -404,11 +658,12 @@ export async function main(argv: string[]): Promise<number> {
             : undefined,
           outFile: path.resolve(outFile),
           custody: {
+            env,
             vault: flag(args, "--vault"),
             item: flag(args, "--item"),
             interactive: args.includes("--interactive") ? true : undefined,
             offlineVaultPath: flag(args, "--offline-vault"),
-            passphrase: flag(args, "--passphrase"),
+            passphrase,
             log: out,
           },
         });

@@ -5,8 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_SQLITE_FULL_QUICK_CHECK_THRESHOLD_BYTES,
   MIGRATION_JOURNAL_FORMAT,
   MigrationCancelledError,
+  MigrationFailpointError,
   MigrationInsufficientDiskSpaceError,
   MigrationSchemaError,
   MigrationSnapshot,
@@ -262,6 +264,7 @@ describe("wire schemas and durable atomic JSON writes", () => {
     const targets = await resolveBackupTargets(dataDir, contract);
     expect(targets.map((t) => ({ path: t.relativePath, kind: t.kind }))).toEqual([
       { path: "notes/sub/one.md", kind: "plain" },
+      { path: "notes/sub/one.md.restoring", kind: "plain" },
       { path: "settings.json", kind: "plain" },
       { path: "study.sqlite", kind: "sqlite" },
     ]);
@@ -842,7 +845,7 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
         fsOps,
         onFailpoint: (fp) => {
           if (fp === "FP_DURING_ROLLBACK_COPY") {
-            flipByteAt(`${dbPath}.restoring`, 0);
+            flipByteAt(path.join(migrationBackupsDir(paths.data), ".tx-restore", "photos.sqlite"), 0);
           }
         },
       }),
@@ -871,7 +874,7 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
         fsOps,
         onFailpoint: (fp) => {
           if (fp === "FP_DURING_ROLLBACK_COPY") {
-            flipByteAt(`${dbPath}.restoring`, midSampleOffset);
+            flipByteAt(path.join(migrationBackupsDir(paths.data), ".tx-restore", "photos.sqlite"), midSampleOffset);
           }
         },
       }),
@@ -982,23 +985,41 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
       files: [updatedEntry],
     });
 
-    // (c) Database <= cowFullHashThresholdBytes STILL runs full PRAGMA quick_check and fails closed!
+    expect(DEFAULT_SQLITE_FULL_QUICK_CHECK_THRESHOLD_BYTES).toBe(4 * 1024 * 1024 * 1024);
+
+    // (c) Database <= sqliteFullQuickCheckThresholdBytes STILL runs full PRAGMA quick_check and fails closed!
     const quickCheckErr = await restoreMigrationSnapshot({
       dataDir: paths.data,
       snapshotDir: snap.snapshotDir,
-      cowFullHashThresholdBytes: dbSize, // sizeBytes <= threshold
+      sqliteFullQuickCheckThresholdBytes: dbSize, // sizeBytes <= threshold
     }).catch((e: unknown) => e);
     expect(quickCheckErr).toBeInstanceOf(MigrationVerificationError);
     expect((quickCheckErr as MigrationVerificationError).message).toContain("quick_check");
 
-    // (a) Database > cowFullHashThresholdBytes with verified sqliteMeta uses fast schema check without scanning every page!
+    // (d) Streaming-copy restores ALWAYS run full PRAGMA quick_check even above sqliteFullQuickCheckThresholdBytes!
+    const streamingQuickCheckErr = await restoreMigrationSnapshot({
+      dataDir: paths.data,
+      snapshotDir: snap.snapshotDir,
+      forceStreamingFallback: true,
+      sqliteFullQuickCheckThresholdBytes: loweredThreshold,
+    }).catch((e: unknown) => e);
+    expect(streamingQuickCheckErr).toBeInstanceOf(MigrationVerificationError);
+    expect((streamingQuickCheckErr as MigrationVerificationError).message).toContain("quick_check");
+
+    // (a) CoW database > sqliteFullQuickCheckThresholdBytes with verified sqliteMeta uses fast schema check without scanning every page!
+    const cowProbe = await probeCowReflink(migrationBackupsDir(paths.data));
+    const cowFsOps: Partial<MigrationFsOps> | undefined = cowProbe.supported
+      ? undefined
+      : { copyFileFicloneForce: (src, dst) => fs.copyFile(src, dst) };
     const fastStart = performance.now();
     const fastRestored = await restoreMigrationSnapshot({
       dataDir: paths.data,
       snapshotDir: snap.snapshotDir,
-      cowFullHashThresholdBytes: loweredThreshold, // sizeBytes > threshold
+      sqliteFullQuickCheckThresholdBytes: loweredThreshold, // sizeBytes > threshold on CoW
+      fsOps: cowFsOps,
     });
     const fastMs = performance.now() - fastStart;
+    expect(fastRestored.mode).toBe("cow-reflink");
     expect(fastRestored.restoredFiles).toEqual(["catalog.sqlite"]);
     expect(fastMs).toBeLessThan(250);
 
@@ -1007,14 +1028,15 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     await restoreMigrationSnapshot({
       dataDir: paths.data,
       snapshotDir: snap.snapshotDir,
-      cowFullHashThresholdBytes: loweredThreshold,
+      sqliteFullQuickCheckThresholdBytes: loweredThreshold,
+      fsOps: cowFsOps,
       verifySqliteDatabase: async () => {
         customVerifyCalls += 1;
       },
     });
     expect(customVerifyCalls).toBe(1);
 
-    // (c) Even above cowFullHashThresholdBytes, omitting sqliteMeta falls back to full PRAGMA quick_check!
+    // (c) Even above sqliteFullQuickCheckThresholdBytes on CoW, omitting sqliteMeta falls back to full PRAGMA quick_check!
     const entryWithoutMeta = { ...updatedEntry };
     delete entryWithoutMeta.sqliteMeta;
     await writeSnapshotManifest(snapshotManifestPath(snap.snapshotDir), {
@@ -1025,9 +1047,611 @@ describe("MigrationSnapshot engine: Phase B/C, cancellation, rollback, and reten
     const noMetaErr = await restoreMigrationSnapshot({
       dataDir: paths.data,
       snapshotDir: snap.snapshotDir,
-      cowFullHashThresholdBytes: loweredThreshold,
+      sqliteFullQuickCheckThresholdBytes: loweredThreshold,
+      fsOps: cowFsOps,
     }).catch((e: unknown) => e);
     expect(noMetaErr).toBeInstanceOf(MigrationVerificationError);
     expect((noMetaErr as MigrationVerificationError).message).toContain("quick_check");
+  });
+
+  async function snapshotTreeInventory(baseDir: string): Promise<{ dirs: string[]; files: Record<string, string> }> {
+    const dirs: string[] = [];
+    const files: Record<string, string> = {};
+    async function walk(absDir: string, relPrefix: string): Promise<void> {
+      const entries = await fs.readdir(absDir, { withFileTypes: true });
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const entry of entries) {
+        const rel = relPrefix.length === 0 ? entry.name : `${relPrefix}/${entry.name}`;
+        if (rel === ".backups" || rel.startsWith(".backups/")) continue;
+        const abs = path.join(absDir, entry.name);
+        if (entry.isDirectory()) {
+          dirs.push(rel);
+          await walk(abs, rel);
+        } else if (entry.isFile()) {
+          files[rel] = await computeFileSha256(abs);
+        }
+      }
+    }
+    await walk(baseDir, "");
+    dirs.sort();
+    return { dirs, files };
+  }
+
+  it("Section 5 regression: preserves user .restoring/.tmp/.partial files, deletes newly created/renamed migration files, and converges after second crash mid-restore", async () => {
+    const paths = makePaths("section5-whole-state");
+    const dbPath = path.join(paths.data, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [
+      [1, "Original note"],
+      [2, "Important record"],
+    ]);
+    await fs.mkdir(path.join(paths.data, "library"), { recursive: true });
+    const restoringUserFile = path.join(paths.data, "library", "personal.restoring");
+    const tmpUserFile = path.join(paths.data, "library", "draft.tmp");
+    const partialUserFile = path.join(paths.data, "library", "archive.partial");
+    const noteFile = path.join(paths.data, "library", "chapter-1.md");
+    await fs.writeFile(restoringUserFile, "untouched user file ending in .restoring\n");
+    await fs.writeFile(tmpUserFile, "untouched user file ending in .tmp\n");
+    await fs.writeFile(partialUserFile, "untouched user file ending in .partial\n");
+    await fs.writeFile(noteFile, "# Chapter 1 v1\n");
+
+    const contract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["study.sqlite", "library/**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // Fold WAL cleanly so pre-migration inventory digest is deterministic.
+    await checkpointSqliteDatabase(dbPath);
+    const preInventory = await snapshotTreeInventory(paths.data);
+    expect(Object.keys(preInventory.files)).toContain("library/personal.restoring");
+    expect(Object.keys(preInventory.files)).toContain("library/draft.tmp");
+    expect(Object.keys(preInventory.files)).toContain("library/archive.partial");
+
+    // (a) & (b): Failed migration creates new index files, a new nested dir, and renames an existing file.
+    const res = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.1",
+      toVersion: "0.9.2",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir }) => {
+        const db = new DatabaseSync(path.join(dataDir, "study.sqlite"));
+        try {
+          db.exec("ALTER TABLE notes ADD COLUMN v2 INTEGER DEFAULT 1; PRAGMA user_version = 2;");
+        } finally {
+          db.close();
+        }
+        await fs.mkdir(path.join(dataDir, "library", "search-index", "shards"), { recursive: true });
+        await fs.writeFile(path.join(dataDir, "library", "search-index", "manifest.idx"), "new-v2-index");
+        await fs.writeFile(path.join(dataDir, "library", "search-index", "shards", "s0.bin"), "shard-0");
+        await fs.rename(path.join(dataDir, "library", "chapter-1.md"), path.join(dataDir, "library", "chapter-1-v2.md"));
+        await fs.writeFile(path.join(dataDir, "library", "chapter-1-v2.md"), "# Chapter 1 v2\n");
+        throw new Error("Simulated failure after creating index and renaming chapter-1.md");
+      },
+    });
+
+    expect(res.outcome).toBe("rolled_back");
+    expect(res.manifest.contract).toEqual(contract);
+    expect(await fs.readFile(restoringUserFile, "utf8")).toBe("untouched user file ending in .restoring\n");
+    expect(await fs.readFile(tmpUserFile, "utf8")).toBe("untouched user file ending in .tmp\n");
+    expect(await fs.readFile(partialUserFile, "utf8")).toBe("untouched user file ending in .partial\n");
+    expect(fsSync.existsSync(path.join(paths.data, "library", "search-index"))).toBe(false);
+    expect(fsSync.existsSync(path.join(paths.data, "library", "chapter-1-v2.md"))).toBe(false);
+    expect(fsSync.existsSync(path.join(migrationBackupsDir(paths.data), ".tx-restore"))).toBe(false);
+    const postInventory = await snapshotTreeInventory(paths.data);
+    expect(postInventory).toEqual(preInventory);
+
+    // (c) Second crash mid-restore (at FP_DURING_ROLLBACK_COPY) converges cleanly on next boot!
+    await acknowledgeRolledBackMigration(paths.state);
+    const secondCrashPaths = makePaths("section5-double-crash");
+    const db2 = path.join(secondCrashPaths.data, "study.sqlite");
+    createSampleWalDb(db2, 1, [[1, "Before double crash"]]);
+    await fs.mkdir(path.join(secondCrashPaths.data, "library"), { recursive: true });
+    await fs.writeFile(path.join(secondCrashPaths.data, "library", "personal.restoring"), "keep-me-through-double-crash\n");
+    await fs.writeFile(path.join(secondCrashPaths.data, "library", "note.md"), "v1-note\n");
+    await checkpointSqliteDatabase(db2);
+    const pre2 = await snapshotTreeInventory(secondCrashPaths.data);
+
+    const fpErr = await runGuardedMigration({
+      app: "study",
+      paths: secondCrashPaths,
+      contract,
+      fromVersion: "0.9.1",
+      toVersion: "0.9.2",
+      forceStreamingFallback: true,
+      onFailpoint: (fp, ctx) => {
+        if (fp === "FP_DURING_ROLLBACK_COPY" && ctx?.fileIndex === 1) {
+          throw new MigrationFailpointError(fp);
+        }
+      },
+      migrate: async ({ dataDir }) => {
+        await fs.mkdir(path.join(dataDir, "library", "new-dir"), { recursive: true });
+        await fs.writeFile(path.join(dataDir, "library", "new-dir", "extra.idx"), "extra");
+        await fs.rename(path.join(dataDir, "library", "note.md"), path.join(dataDir, "library", "note-renamed.md"));
+        throw new Error("trigger rollback then crash mid-restore");
+      },
+    }).catch((e: unknown) => e);
+    expect(fpErr).toBeInstanceOf(MigrationFailpointError);
+    // Transaction temp directory existed during interrupted restore inside .backups/.tx-restore (never beside user files).
+    expect(fsSync.existsSync(path.join(migrationBackupsDir(secondCrashPaths.data), ".tx-restore"))).toBe(true);
+
+    // Boot recovery replays restore idempotently and cleans .backups/.tx-restore completely.
+    const recovered = await recoverPendingMigrationOnBoot({
+      app: "study",
+      paths: secondCrashPaths,
+      forceStreamingFallback: true,
+    });
+    expect(recovered.outcome).toBe("auto_fallback_prev");
+    expect(fsSync.existsSync(path.join(migrationBackupsDir(secondCrashPaths.data), ".tx-restore"))).toBe(false);
+    expect(await snapshotTreeInventory(secondCrashPaths.data)).toEqual(pre2);
+  });
+
+  it("Section 5 regression (preMigrationInventory): removes newly created files/dirs outside backupGlobs while preserving pre-existing empty dirs and unmanaged files", async () => {
+    const paths = makePaths("section5-narrow-globs");
+    const dbPath = path.join(paths.data, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "Original"]]);
+    await fs.mkdir(path.join(paths.data, "library"), { recursive: true });
+    await fs.mkdir(path.join(paths.data, "notes", "empty-notebook"), { recursive: true });
+    await fs.mkdir(path.join(paths.data, "unmanaged"), { recursive: true });
+    await fs.writeFile(path.join(paths.data, "library", "personal.restoring"), "personal-restoring-data\n");
+    await fs.writeFile(path.join(paths.data, "notes", "note1.md"), "note1-v1\n");
+    await fs.writeFile(path.join(paths.data, "notes", "old.md"), "old-v1\n");
+    await fs.writeFile(path.join(paths.data, "unmanaged", "keep.txt"), "unmanaged-preexisting\n");
+    await checkpointSqliteDatabase(dbPath);
+
+    // Narrow backupGlobs matching real Study/Photos contracts (does NOT include indexes/** or unmanaged/**).
+    const narrowContract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["study.sqlite", "library/**", "notes/**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    const preInventory = await snapshotTreeInventory(paths.data);
+    expect(preInventory.dirs).toContain("notes/empty-notebook");
+    expect(Object.keys(preInventory.files)).toContain("unmanaged/keep.txt");
+
+    const res = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract: narrowContract,
+      fromVersion: "0.9.1",
+      toVersion: "0.9.2",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir }) => {
+        await fs.writeFile(path.join(dataDir, "notes", "note1.md"), "note1-v2\n");
+        await fs.rename(path.join(dataDir, "notes", "old.md"), path.join(dataDir, "notes", "renamed.md"));
+        // Also rename a pre-existing empty directory during the failed migration!
+        await fs.rename(path.join(dataDir, "notes", "empty-notebook"), path.join(dataDir, "notes", "moved-empty"));
+        // Create a brand-new directory + file OUTSIDE backupGlobs!
+        await fs.mkdir(path.join(dataDir, "indexes", "nested"), { recursive: true });
+        await fs.writeFile(path.join(dataDir, "indexes", "new.idx"), "v2-index");
+        await fs.writeFile(path.join(dataDir, "indexes", "nested", "shard.bin"), "shard");
+        throw new Error("Simulated failure after creating indexes/new.idx outside backupGlobs");
+      },
+    });
+
+    expect(res.outcome).toBe("rolled_back");
+    expect(res.manifest.preMigrationInventory).toBeDefined();
+    expect(fsSync.existsSync(path.join(paths.data, "indexes"))).toBe(false);
+    expect(fsSync.existsSync(path.join(paths.data, "notes", "renamed.md"))).toBe(false);
+    expect(fsSync.existsSync(path.join(paths.data, "notes", "empty-notebook"))).toBe(true);
+    expect(await fs.readFile(path.join(paths.data, "unmanaged", "keep.txt"), "utf8")).toBe("unmanaged-preexisting\n");
+    expect(await fs.readFile(path.join(paths.data, "library", "personal.restoring"), "utf8")).toBe("personal-restoring-data\n");
+    expect(await snapshotTreeInventory(paths.data)).toEqual(preInventory);
+  });
+
+  it("Section 5 regression (stateDir == dataDir): never deletes migration-journal.json or migration.lock during rollback with backupGlobs ['**']", async () => {
+    const sharedDir = path.join(root, "section5-shared-state-data");
+    await fs.mkdir(sharedDir, { recursive: true });
+    const sharedPaths = {
+      data: sharedDir,
+      state: sharedDir,
+      logs: sharedDir,
+    };
+    const dbPath = path.join(sharedDir, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "Before"]]);
+    await fs.writeFile(path.join(sharedDir, "note.md"), "clean-v1\n");
+    await fs.writeFile(path.join(sharedDir, "migration.lock"), "active-lock\n");
+    await checkpointSqliteDatabase(dbPath);
+
+    const wildcardContract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // Crash mid-rollback-copy: journal & migration.lock MUST survive rollback cleanup!
+    let journalExistedAtCrash = false;
+    let lockExistedAtCrash = false;
+    await expect(
+      runGuardedMigration({
+        app: "study",
+        paths: sharedPaths,
+        contract: wildcardContract,
+        fromVersion: "0.9.7",
+        toVersion: "0.9.8",
+        forceStreamingFallback: true,
+        migrate: async ({ dataDir }) => {
+          await fs.writeFile(path.join(dataDir, "note.md"), "CORRUPTED-HALF-MIGRATED");
+          await fs.writeFile(path.join(dataDir, "extra.bin"), "extraneous");
+          throw new Error("Simulated migration failure");
+        },
+        onFailpoint: async (fp) => {
+          if (fp === "FP_DURING_ROLLBACK_COPY") {
+            journalExistedAtCrash = fsSync.existsSync(migrationJournalPath(sharedDir));
+            lockExistedAtCrash = fsSync.existsSync(path.join(sharedDir, "migration.lock"));
+            throw new MigrationFailpointError(fp, "Simulated crash during rollback copy");
+          }
+        },
+      }),
+    ).rejects.toThrow(MigrationFailpointError);
+
+    expect(journalExistedAtCrash).toBe(true);
+    expect(lockExistedAtCrash).toBe(true);
+    expect(fsSync.existsSync(migrationJournalPath(sharedDir))).toBe(true);
+
+    // Boot recovery sees the intact journal and converges cleanly!
+    const recovered = await recoverPendingMigrationOnBoot({
+      app: "study",
+      paths: sharedPaths,
+      contract: wildcardContract,
+      forceStreamingFallback: true,
+    });
+    expect(recovered.outcome).toBe("auto_fallback_prev");
+    expect(await fs.readFile(path.join(sharedDir, "note.md"), "utf8")).toBe("clean-v1\n");
+    expect(fsSync.existsSync(path.join(sharedDir, "extra.bin"))).toBe(false);
+    expect(fsSync.existsSync(path.join(sharedDir, "migration.lock"))).toBe(true);
+    expect(fsSync.existsSync(migrationJournalPath(sharedDir))).toBe(true);
+
+    // Live AppLock file MUST NOT have been snapshotted or left behind as a stale lock after release!
+    const locksDir = path.join(sharedDir, "locks");
+    const remainingLocks = fsSync.existsSync(locksDir) ? await fs.readdir(locksDir) : [];
+    expect(remainingLocks).toEqual([]);
+
+    // Also verify snapshot manifest excluded locks/<hash>.lock and migration-journal.json.
+    const snapshotFolder = recovered.journal!.snapshotDir;
+    const manifest = await readSnapshotManifest(snapshotManifestPath(path.join(sharedDir, ".backups", snapshotFolder)));
+    expect(manifest.files.some((f) => f.relativePath.startsWith("locks/") || f.relativePath === "migration-journal.json")).toBe(
+      false,
+    );
+  });
+
+  it("Section 5 regression (nested stateDir/logsDir inside dataDir): never snapshots or corrupts nested state/migration-journal.json across 2 consecutive migrations", async () => {
+    const dataDir = path.join(root, "section5-nested-state");
+    const nestedPaths = {
+      data: dataDir,
+      state: path.join(dataDir, "state"),
+      logs: path.join(dataDir, "logs"),
+    };
+    const dbPath = path.join(dataDir, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "V1"]]);
+    await fs.writeFile(path.join(dataDir, "note.md"), "note-v1\n");
+    await checkpointSqliteDatabase(dbPath);
+
+    const wildcardContract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // Migration 1 commits cleanly, leaving dataDir/state/migration-journal.json on disk.
+    const mig1 = await runGuardedMigration({
+      app: "study",
+      paths: nestedPaths,
+      contract: wildcardContract,
+      fromVersion: "0.9.6",
+      toVersion: "0.9.7",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir: dir }) => {
+        await fs.writeFile(path.join(dir, "note.md"), "note-v2\n");
+      },
+    });
+    expect(mig1.outcome).toBe("committed");
+    expect(fsSync.existsSync(migrationJournalPath(nestedPaths.state))).toBe(true);
+    expect(
+      mig1.manifest.files.some((f) => f.relativePath.startsWith("state/") || f.relativePath.startsWith("logs/")),
+    ).toBe(false);
+
+    // Migration 2 fails: rollback MUST NOT throw MigrationSnapshotCorruptError on state/migration-journal.json
+    // and MUST restore note.md back to note-v2 while keeping state/migration-journal.json intact!
+    const mig2 = await runGuardedMigration({
+      app: "study",
+      paths: nestedPaths,
+      contract: wildcardContract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir: dir }) => {
+        await fs.writeFile(path.join(dir, "note.md"), "note-v3-broken\n");
+        await fs.writeFile(path.join(dir, "orphan.bin"), "orphan");
+        throw new Error("Simulated migration 2 failure");
+      },
+    });
+    expect(mig2.outcome).toBe("rolled_back");
+    expect(mig2.journal.phase).toBe("rolled_back");
+    expect(
+      mig2.manifest.files.some((f) => f.relativePath.startsWith("state/") || f.relativePath.startsWith("logs/")),
+    ).toBe(false);
+    expect(await fs.readFile(path.join(dataDir, "note.md"), "utf8")).toBe("note-v2\n");
+    expect(fsSync.existsSync(path.join(dataDir, "orphan.bin"))).toBe(false);
+    expect(fsSync.existsSync(migrationJournalPath(nestedPaths.state))).toBe(true);
+    expect(mig2.rollbackLogPath && fsSync.existsSync(mig2.rollbackLogPath)).toBe(true);
+  });
+
+  it("Section 5 regression (superseded rollback): allows newer toVersion 0.9.9 to migrate cleanly after failed 0.9.8 while preserving auto_fallback_prev for repeated 0.9.8", async () => {
+    const paths = makePaths("section5-superseded-rollback");
+    const dbPath = path.join(paths.data, "study.sqlite");
+    createSampleWalDb(dbPath, 1, [[1, "Baseline"]]);
+    await checkpointSqliteDatabase(dbPath);
+    const contract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "study",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "study.sqlite", userVersion: 2 }],
+      noteFormatVersion: 2,
+      backupGlobs: ["**"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // 1. Failed 0.9.7 -> 0.9.8 leaves rolled_back journal (bootFailureCount: 1).
+    const failed098 = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async () => {
+        throw new Error("0.9.8 migration bug");
+      },
+    });
+    expect(failed098.outcome).toBe("rolled_back");
+    expect(failed098.journal.toVersion).toBe("0.9.8");
+    expect(failed098.journal.bootFailureCount).toBe(1);
+
+    // 2. Retrying the SAME broken 0.9.8 without acknowledging still escalates to auto_fallback_prev!
+    const retry098 = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async () => {
+        throw new Error("should not execute");
+      },
+    });
+    expect(retry098.outcome).toBe("auto_fallback_prev");
+    expect(retry098.journal.bootFailureCount).toBe(2);
+
+    // 3. Upgrading to fixed 0.9.9 (even with unacknowledged 0.9.8 rolled_back journal on disk!)
+    // clears the superseded 0.9.8 journal and executes a fresh guarded migration cleanly!
+    const upgraded099 = await runGuardedMigration({
+      app: "study",
+      paths,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.9",
+      forceStreamingFallback: true,
+      migrate: async ({ dataDir }) => {
+        await fs.writeFile(path.join(dataDir, "migrated-099.txt"), "ok\n");
+      },
+    });
+    expect(upgraded099.outcome).toBe("committed");
+    expect(upgraded099.journal.toVersion).toBe("0.9.9");
+    expect(upgraded099.journal.bootFailureCount).toBe(0);
+    expect(await fs.readFile(path.join(paths.data, "migrated-099.txt"), "utf8")).toBe("ok\n");
+
+    // 4. Also verify recoverPendingMigrationOnBoot({ currentAppVersion: "0.9.7" }) clears superseded rolled_back journal.
+    const paths2 = makePaths("section5-superseded-boot");
+    createSampleWalDb(path.join(paths2.data, "study.sqlite"), 1, [[1, "Baseline2"]]);
+    await checkpointSqliteDatabase(path.join(paths2.data, "study.sqlite"));
+    const failed2 = await runGuardedMigration({
+      app: "study",
+      paths: paths2,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      migrate: async () => {
+        throw new Error("0.9.8 failure");
+      },
+    });
+    expect(failed2.outcome).toBe("rolled_back");
+    const boot097 = await recoverPendingMigrationOnBoot({
+      app: "study",
+      paths: paths2,
+      contract,
+      currentAppVersion: "0.9.7",
+    });
+    expect(boot097.outcome).toBe("none");
+    expect(fsSync.existsSync(migrationJournalPath(paths2.state))).toBe(false);
+  });
+
+  it("Section 5 regression: budgets streaming-copy preflight for 2x+headroom and completes bounded-peak 2x restore on tight-quota volumes", async () => {
+    // (1) Preflight math check: 100 GiB DB requires 100 GiB + 100 GiB + 20 GiB = 220 GiB; 120 GiB + 100 MiB MUST fail!
+    const paths100 = makePaths("section5-preflight-100g");
+    const db100 = path.join(paths100.data, "photos.sqlite");
+    createSampleWalDb(db100, 1, [[1, "x"]]);
+    await checkpointSqliteDatabase(db100);
+    const actualDbSize = (await fs.stat(db100)).size;
+    const contract: StorageContract = {
+      format: STORAGE_CONTRACT_FORMAT,
+      app: "photos",
+      dataSchemaVersion: 2,
+      sqliteDatabases: [{ path: "photos.sqlite", userVersion: 2 }],
+      noteFormatVersion: 0,
+      backupGlobs: ["photos.sqlite"],
+      excludeGlobs: [".backups/**"],
+    };
+
+    // Scale floor down to prove total + maxSingle + max(0.2*total, floor) formula strictly rejects 1.2x + floor!
+    const smallFloor = 4096;
+    const insufficientForRestore = Math.ceil(actualDbSize * 1.2) + smallFloor;
+    const requiredByNewBudget = actualDbSize + actualDbSize + Math.max(Math.ceil(actualDbSize * 0.2), smallFloor);
+    expect(insufficientForRestore).toBeLessThan(requiredByNewBudget);
+
+    const preErr = await createMigrationSnapshot({
+      app: "photos",
+      dataDir: paths100.data,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      diskSpaceSafetyFloorBytes: smallFloor,
+      fsOps: {
+        statfsSync: () => ({ bavail: insufficientForRestore, bsize: 1 }),
+      },
+    }).catch((e: unknown) => e);
+    expect(preErr).toBeInstanceOf(MigrationInsufficientDiskSpaceError);
+    expect((preErr as MigrationInsufficientDiskSpaceError).requiredBytes).toBe(requiredByNewBudget);
+
+    // (2) Bounded-peak 2x streaming restore on tight-quota volume:
+    //     Volume has a 2 MiB DB. After snapshot takes 2 MiB, ONLY 512 KiB remains free (< 2 MiB DB size!).
+    //     Without unlinking live dstPath first, streaming into .tx-restore would hit ENOSPC!
+    const tightPaths = makePaths("section5-tight-2x");
+    const tightDb = path.join(tightPaths.data, "photos.sqlite");
+    await fs.mkdir(tightPaths.data, { recursive: true });
+    {
+      const db = new DatabaseSync(tightDb);
+      try {
+        db.exec("PRAGMA journal_mode = WAL; PRAGMA user_version = 1;");
+        db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB);");
+        const chunk = Buffer.alloc(64 * 1024, 0x42);
+        const ins = db.prepare("INSERT INTO blobs (id, data) VALUES (?, ?)");
+        for (let i = 1; i <= 32; i++) ins.run(i, chunk);
+      } finally {
+        db.close();
+      }
+    }
+    await checkpointSqliteDatabase(tightDb);
+    const dbBytes = (await fs.stat(tightDb)).size;
+    expect(dbBytes).toBeGreaterThan(1_500_000);
+    const preSha = await computeFileSha256(tightDb);
+
+    const snap = await createMigrationSnapshot({
+      app: "photos",
+      dataDir: tightPaths.data,
+      contract,
+      fromVersion: "0.9.7",
+      toVersion: "0.9.8",
+      forceStreamingFallback: true,
+      diskSpaceSafetyMultiplier: 0,
+      diskSpaceSafetyFloorBytes: 0,
+    });
+
+    // Mutate live DB to simulate failed migration.
+    {
+      const db = new DatabaseSync(tightDb);
+      try {
+        db.exec("DELETE FROM blobs WHERE id <= 10; PRAGMA user_version = 2;");
+      } finally {
+        db.close();
+      }
+    }
+
+    // Simulate tight volume quota: 512 KiB free while live tightDb exists; freeing tightDb releases dbBytes!
+    const initialFreeBytes = 512 * 1024;
+    let liveUnlinkedBeforeCopy = false;
+    let freeBytes = initialFreeBytes;
+    const tightFsOps: Partial<MigrationFsOps> = {
+      statfsSync: () => ({ bavail: freeBytes, bsize: 1 }),
+      rm: async (target, opts) => {
+        const wasTarget = path.resolve(String(target)) === path.resolve(tightDb);
+        let sz = 0;
+        if (wasTarget) {
+          try {
+            sz = (await fs.stat(tightDb)).size;
+          } catch {
+            sz = 0;
+          }
+        }
+        await fs.rm(target, opts);
+        if (wasTarget && sz > 0) {
+          freeBytes += sz;
+          liveUnlinkedBeforeCopy = true;
+        }
+      },
+      open: async (filePath, flags, mode) => {
+        const handle = await fs.open(filePath, flags, mode);
+        if (String(filePath).includes(".tx-restore") && flags === "w") {
+          return new Proxy(handle, {
+            get(target, prop, receiver) {
+              if (prop === "write") {
+                return async (...args: unknown[]) => {
+                  const len = Number(args[2] ?? 0);
+                  if (len > freeBytes) {
+                    throw Object.assign(new Error("ENOSPC: simulated tight quota exceeded"), { code: "ENOSPC" });
+                  }
+                  freeBytes -= len;
+                  return (target.write as (...a: unknown[]) => unknown)(...args);
+                };
+              }
+              const val = Reflect.get(target, prop, receiver);
+              return typeof val === "function" ? val.bind(target) : val;
+            },
+          });
+        }
+        return handle;
+      },
+    };
+
+    const restored = await restoreMigrationSnapshot({
+      dataDir: tightPaths.data,
+      snapshotDir: snap.snapshotDir,
+      forceStreamingFallback: true,
+      fsOps: tightFsOps,
+    });
+    expect(liveUnlinkedBeforeCopy).toBe(true);
+    expect(restored.restoredFiles).toEqual(["photos.sqlite"]);
+    expect(await computeFileSha256(tightDb)).toBe(preSha);
+    {
+      const verifyDb = new DatabaseSync(tightDb, { readOnly: true });
+      try {
+        expect(Number((verifyDb.prepare("PRAGMA user_version").get() as { user_version: number }).user_version)).toBe(1);
+        expect(String(Object.values(verifyDb.prepare("PRAGMA integrity_check").get() as Record<string, unknown>)[0])).toBe("ok");
+        expect(Number((verifyDb.prepare("SELECT COUNT(*) AS c FROM blobs").get() as { c: number }).c)).toBe(32);
+      } finally {
+        verifyDb.close();
+      }
+    }
+
+    // (3) Safety proof: on tight volume, if snapshot source is tampered, live dstPath MUST NOT be unlinked!
+    const snapDb = path.join(snap.snapshotDir, "photos.sqlite");
+    flipByteAt(snapDb, dbBytes - 1);
+    let unlinkedOnTamper = false;
+    await expect(
+      restoreMigrationSnapshot({
+        dataDir: tightPaths.data,
+        snapshotDir: snap.snapshotDir,
+        forceStreamingFallback: true,
+        fsOps: {
+          statfsSync: () => ({ bavail: 512 * 1024, bsize: 1 }),
+          rm: async (target, opts) => {
+            if (path.resolve(String(target)) === path.resolve(tightDb)) unlinkedOnTamper = true;
+            await fs.rm(target, opts);
+          },
+        },
+      }),
+    ).rejects.toBeInstanceOf(MigrationSnapshotCorruptError);
+    expect(unlinkedOnTamper).toBe(false);
+    expect(fsSync.existsSync(tightDb)).toBe(true);
   });
 });
