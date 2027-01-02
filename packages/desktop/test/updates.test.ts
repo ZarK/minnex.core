@@ -13,6 +13,7 @@ import {
   UPDATE_SETTINGS_SCHEMA,
   UPDATE_SETTINGS_V2_SCHEMA,
   UpdateController,
+  authorizeSignedDesktopUpdate,
   canSelfUpdate,
   channelOfVersion,
   defaultUpdateFeed,
@@ -47,6 +48,7 @@ import {
   UPDATE_FEED_FORMAT,
   UPDATE_POLICY_FORMAT,
   UPDATE_TIMESTAMP_FORMAT,
+  defaultUpdateSettingsV2,
   type ReleaseManifest,
   type UpdateFeedDocument,
   type UpdatePolicyDocument,
@@ -1588,6 +1590,632 @@ describe("Sections 1, 2, 3: Unified signed UpdateController (Stage 0/1 policy, 2
         zeroHybridPrivateKeys(rel1Pair);
         zeroHybridPrivateKeys(rel2Pair);
         zeroHybridPrivateKeys(tsPair);
+      }
+    },
+  );
+});
+
+describe("bounded update check and download transition headers", () => {
+  function createSignedMetadataFixture(opts: {
+    app: string;
+    targetKey: string;
+    filename: string;
+    downloadUrl: string;
+    artifactBytes: Buffer;
+    version: string;
+    nowIso: string;
+  }) {
+    const rootPair = generateHybridKeyPair();
+    const relPair = generateHybridKeyPair();
+    const tsPair = generateHybridKeyPair();
+    const rootPub = exportHybridPublicKeys(rootPair);
+    const relPub = exportHybridPublicKeys(relPair);
+    const tsPub = exportHybridPublicKeys(tsPair);
+
+    const rootAnchor: ColdRootTrustAnchor = {
+      keyId: "root-2027-v1",
+      ed25519SpkiBase64: rootPub.ed25519SpkiBase64,
+      mldsa65SpkiBase64: rootPub.mldsa65SpkiBase64,
+      notBefore: "2027-01-01T00:00:00.000Z",
+      notAfter: "2037-01-01T00:00:00.000Z",
+      provisioned: true,
+    };
+    const relCert = signReleaseCertificate(
+      {
+        format: SIGNING_CERT_FORMAT,
+        keyId: "release-2027-v1",
+        issuerRootKeyId: "root-2027-v1",
+        purpose: "update-feed-signing",
+        notBefore: "2027-01-01T00:00:00.000Z",
+        notAfter: "2028-01-01T00:00:00.000Z",
+        publicKeys: relPub,
+      },
+      rootPair,
+    );
+    const tsCert = signReleaseCertificate(
+      {
+        format: SIGNING_CERT_FORMAT,
+        keyId: "timestamp-2027-v1",
+        issuerRootKeyId: "root-2027-v1",
+        purpose: "update-timestamp-signing",
+        notBefore: "2027-01-01T00:00:00.000Z",
+        notAfter: "2028-01-01T00:00:00.000Z",
+        publicKeys: tsPub,
+      },
+      rootPair,
+    );
+
+    const artifactSha256 = createHash("sha256").update(opts.artifactBytes).digest("hex");
+    const artifactSha512 = digest512(opts.artifactBytes);
+
+    function buildDocs(seq: number) {
+      const revObj = signRevocationList(
+        {
+          format: KEY_REVOCATION_FORMAT,
+          issuerRootKeyId: "root-2027-v1",
+          sequence: seq,
+          publishedAt: opts.nowIso,
+          revokedKeys: [],
+        },
+        rootPair,
+      );
+      const revText = `${JSON.stringify(revObj, null, 2)}\n`;
+      const revBuf = Buffer.from(revText, "utf8");
+
+      const feedObj = signUpdateFeed(
+        {
+          format: UPDATE_FEED_FORMAT,
+          app: opts.app,
+          feedSequence: seq,
+          publishedAt: opts.nowIso,
+          expiresAt: new Date(Date.parse(opts.nowIso) + 30 * 86_400_000).toISOString(),
+          revocationsUrl: "https://minnex.app/updates/revocations.json",
+          channels: {
+            latest: {
+              version: opts.version,
+              artifacts: {
+                [opts.targetKey]: {
+                  filename: opts.filename,
+                  url: opts.downloadUrl,
+                  sizeBytes: opts.artifactBytes.length,
+                  sha256: artifactSha256,
+                  sha512: artifactSha512,
+                },
+              },
+            },
+          },
+          releases: [
+            {
+              format: RELEASE_MANIFEST_FORMAT,
+              app: opts.app,
+              version: opts.version,
+              channel: "latest",
+              releasedAt: opts.nowIso,
+              category: "recommended",
+              platforms: ["all"],
+              summary: "Recommended desktop release.",
+              wireProtocolVersion: 2,
+            },
+          ],
+          signingCert: relCert,
+        },
+        relPair,
+      );
+      const feedText = `${JSON.stringify(feedObj, null, 2)}\n`;
+      const feedBuf = Buffer.from(feedText, "utf8");
+
+      const tsObj = signUpdateTimestamp(
+        {
+          format: UPDATE_TIMESTAMP_FORMAT,
+          app: opts.app,
+          timestampSequence: seq,
+          publishedAt: opts.nowIso,
+          expiresAt: new Date(Date.parse(opts.nowIso) + 7 * 86_400_000).toISOString(),
+          feed: {
+            sequence: feedObj.feedSequence,
+            sha256: createHash("sha256").update(feedBuf).digest("hex"),
+            sizeBytes: feedBuf.length,
+          },
+          revocations: {
+            sequence: revObj.sequence,
+            sha256: createHash("sha256").update(revBuf).digest("hex"),
+            sizeBytes: revBuf.length,
+          },
+          signingCert: tsCert,
+        },
+        tsPair,
+      );
+      const tsText = `${JSON.stringify(tsObj, null, 2)}\n`;
+      return { revText, tsText, feedText };
+    }
+
+    return {
+      rootAnchor,
+      buildDocs,
+      cleanup() {
+        zeroHybridPrivateKeys(rootPair);
+        zeroHybridPrivateKeys(relPair);
+        zeroHybridPrivateKeys(tsPair);
+      },
+    };
+  }
+
+  function normalizeHeaders(headersInit: RequestInit["headers"]): Record<string, string> {
+    const normalized: Record<string, string> = {};
+    const h = new Headers(headersInit);
+    h.forEach((value, key) => {
+      normalized[key.toLowerCase()] = value;
+    });
+    return normalized;
+  }
+
+  it.runIf(HAS_NATIVE_PQC)(
+    "sends x-minnex-version, x-minnex-target, and x-minnex-initial ('1' then '0') strictly on hop 0 of minnex-update.json and never on revocations.json, timestamp.json, or redirect hops",
+    async () => {
+      const baseNow = new Date("2027-01-12T10:00:00.000Z");
+      const artifactBytes = Buffer.from("ELF-signed-study-0.9.3-appimage");
+      const fixture = createSignedMetadataFixture({
+        app: "study",
+        targetKey: "linux-x64:appimage",
+        filename: "Minnex.Study-0.9.3-linux-x64.AppImage",
+        downloadUrl: "https://minnex.app/updates/study/download/0.9.3/Minnex.Study-0.9.3-linux-x64.AppImage",
+        artifactBytes,
+        version: "0.9.3",
+        nowIso: baseNow.toISOString(),
+      });
+
+      try {
+        const dir = scratch();
+        const settingsFile = path.join(dir, "updates.json");
+        const revocationsUrl = "https://minnex.app/updates/revocations.json";
+        const timestampUrl = "https://minnex.app/updates/study/timestamp.json";
+        const feedUrl = "https://minnex.app/updates/study/minnex-update.json";
+        const redirectedFeedUrl = "https://minnex.app/updates/study/v1/minnex-update.json";
+
+        const observed: Array<{ url: string; headers: Record<string, string> }> = [];
+        const routes = new Map<string, () => Response>();
+        const mockFetch = (async (input: string | URL, init?: RequestInit) => {
+          const url = String(input);
+          observed.push({ url, headers: normalizeHeaders(init?.headers) });
+          const handler = routes.get(url);
+          if (!handler) return new Response("not found", { status: 404 });
+          return handler();
+        }) as unknown as typeof fetch;
+
+        const docs1 = fixture.buildDocs(1);
+
+        // 1. Negative case: failed minnex-update.json fetch sends x-minnex-initial: "1" on hop 0,
+        // omits x-minnex-* on revocations.json and timestamp.json, and does NOT persist initialCheckSent: true.
+        routes.set(revocationsUrl, () => new Response(docs1.revText, { status: 200 }));
+        routes.set(timestampUrl, () => new Response(docs1.tsText, { status: 200 }));
+        routes.set(feedUrl, () => new Response("unavailable", { status: 503 }));
+
+        const failedAuth = await authorizeSignedDesktopUpdate({
+          version: "0.9.2",
+          channel: "latest",
+          stateFile: defaultUpdateSettingsV2("0.9.2"),
+          persistState: (next) => writeUpdateStateFile(settingsFile, next),
+          signed: {
+            app: "study",
+            revocationsUrl,
+            timestampUrl,
+            feedUrl,
+            trustAnchors: [fixture.rootAnchor],
+            target: "linux-x64",
+            installKind: "appimage",
+            fetch: mockFetch,
+          },
+          now: baseNow,
+        });
+        expect(failedAuth.ok).toBe(false);
+        expect(failedAuth.stateFile.initialCheckSent).toBe(false);
+        expect(readUpdateStateFile(settingsFile, "0.9.2").initialCheckSent).toBe(false);
+        expect(observed).toEqual([
+          { url: revocationsUrl, headers: { accept: "application/json" } },
+          { url: timestampUrl, headers: { accept: "application/json" } },
+          {
+            url: feedUrl,
+            headers: {
+              accept: "application/json",
+              "x-minnex-version": "0.9.2",
+              "x-minnex-target": "linux-x64",
+              "x-minnex-initial": "1",
+            },
+          },
+        ]);
+
+        // 2. First successful check WITH a same-origin 302 redirect on minnex-update.json:
+        // hop 0 receives x-minnex-version, x-minnex-target, and x-minnex-initial: "1";
+        // hop 1 (redirect destination) receives ZERO x-minnex-* headers;
+        // initialCheckSent: true is persisted in updates.json.
+        observed.length = 0;
+        routes.set(
+          feedUrl,
+          () => new Response(null, { status: 302, headers: { location: redirectedFeedUrl } }),
+        );
+        routes.set(redirectedFeedUrl, () => new Response(docs1.feedText, { status: 200 }));
+
+        const firstAuth = await authorizeSignedDesktopUpdate({
+          version: "0.9.2",
+          channel: "latest",
+          stateFile: readUpdateStateFile(settingsFile, "0.9.2"),
+          persistState: (next) => writeUpdateStateFile(settingsFile, next),
+          signed: {
+            app: "study",
+            revocationsUrl,
+            timestampUrl,
+            feedUrl,
+            trustAnchors: [fixture.rootAnchor],
+            target: "linux-x64",
+            installKind: "appimage",
+            fetch: mockFetch,
+          },
+          now: baseNow,
+        });
+        expect(firstAuth.ok).toBe(true);
+        expect(firstAuth.stateFile.initialCheckSent).toBe(true);
+        expect(readUpdateStateFile(settingsFile, "0.9.2").initialCheckSent).toBe(true);
+        expect(observed).toEqual([
+          { url: revocationsUrl, headers: { accept: "application/json" } },
+          { url: timestampUrl, headers: { accept: "application/json" } },
+          {
+            url: feedUrl,
+            headers: {
+              accept: "application/json",
+              "x-minnex-version": "0.9.2",
+              "x-minnex-target": "linux-x64",
+              "x-minnex-initial": "1",
+            },
+          },
+          {
+            url: redirectedFeedUrl,
+            headers: {
+              accept: "application/json",
+            },
+          },
+        ]);
+
+        // 3. Second check reads persisted initialCheckSent: true and sends x-minnex-initial: "0"
+        // strictly on hop 0 of minnex-update.json (and still omits x-minnex-* on revocations.json and timestamp.json).
+        observed.length = 0;
+        const docs2 = fixture.buildDocs(2);
+        routes.set(revocationsUrl, () => new Response(docs2.revText, { status: 200 }));
+        routes.set(timestampUrl, () => new Response(docs2.tsText, { status: 200 }));
+        routes.set(feedUrl, () => new Response(docs2.feedText, { status: 200 }));
+
+        const secondAuth = await authorizeSignedDesktopUpdate({
+          version: "0.9.2",
+          channel: "latest",
+          stateFile: readUpdateStateFile(settingsFile, "0.9.2"),
+          persistState: (next) => writeUpdateStateFile(settingsFile, next),
+          signed: {
+            app: "study",
+            revocationsUrl,
+            timestampUrl,
+            feedUrl,
+            trustAnchors: [fixture.rootAnchor],
+            target: "linux-x64",
+            installKind: "appimage",
+            fetch: mockFetch,
+          },
+          now: new Date(baseNow.getTime() + UPDATE_INTERVAL_MS),
+        });
+        expect(secondAuth.ok).toBe(true);
+        expect(secondAuth.stateFile.initialCheckSent).toBe(true);
+        expect(observed).toEqual([
+          { url: revocationsUrl, headers: { accept: "application/json" } },
+          { url: timestampUrl, headers: { accept: "application/json" } },
+          {
+            url: feedUrl,
+            headers: {
+              accept: "application/json",
+              "x-minnex-version": "0.9.2",
+              "x-minnex-target": "linux-x64",
+              "x-minnex-initial": "0",
+            },
+          },
+        ]);
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
+
+  it.runIf(HAS_NATIVE_PQC)(
+    "sets updater.requestHeaders with x-minnex-from-version and x-minnex-target before downloadUpdate(), forwards them via real electron-updater, and never sets them in Stage 0, offlineOnly, or rejected checks",
+    async () => {
+      const baseNow = new Date("2027-01-12T10:00:00.000Z");
+      const installerBytes = Buffer.from("MZ-signed-minnex-example-0.9.3-windows-x64-installer");
+      const installerName = `Minnex.Example-0.9.3-windows-x64.exe`;
+      const fixture = createSignedMetadataFixture({
+        app: "example",
+        targetKey: "win-x64:nsis",
+        filename: installerName,
+        downloadUrl: `https://minnex.app/updates/example/download/0.9.3/${installerName}`,
+        artifactBytes: installerBytes,
+        version: "0.9.3",
+        nowIso: baseNow.toISOString(),
+      });
+
+      let localServer: Server | null = null;
+      try {
+        class HeaderTrackingUpdater implements UpdaterLike {
+          autoDownload = true;
+          autoInstallOnAppQuit = false;
+          allowPrerelease = false;
+          allowDowngrade = true;
+          requestHeaders?: Record<string, string> | null;
+          providerVersion: string | null = "0.9.3";
+          stagedFileToWrite: string | null = null;
+          headersDuringCheck: Record<string, string> | null | undefined;
+          headersDuringDownload: Record<string, string> | null | undefined;
+          downloadCalls = 0;
+          private listeners = new Map<string, Array<(...a: any[]) => void>>();
+
+          setFeedURL() {}
+          async checkForUpdates() {
+            this.headersDuringCheck = this.requestHeaders ? { ...this.requestHeaders } : this.requestHeaders;
+            if (!this.providerVersion) return { isUpdateAvailable: false, updateInfo: { version: "0.9.2" } };
+            return { isUpdateAvailable: true, updateInfo: { version: this.providerVersion } };
+          }
+          async downloadUpdate() {
+            this.downloadCalls += 1;
+            this.headersDuringDownload = this.requestHeaders ? { ...this.requestHeaders } : this.requestHeaders;
+            if (!this.stagedFileToWrite) return [];
+            mkdirSync(path.dirname(this.stagedFileToWrite), { recursive: true });
+            writeFileSync(this.stagedFileToWrite, installerBytes);
+            for (const fn of this.listeners.get("update-downloaded") ?? []) {
+              fn({ version: this.providerVersion, downloadedFile: this.stagedFileToWrite });
+            }
+            return [this.stagedFileToWrite];
+          }
+          quitAndInstall() {}
+          on(event: string, listener: (...args: any[]) => void) {
+            const list = this.listeners.get(event) ?? [];
+            list.push(listener);
+            this.listeners.set(event, list);
+            return this;
+          }
+        }
+
+        const docs = fixture.buildDocs(1);
+        const stage1Policy: UpdatePolicyDocument = {
+          format: UPDATE_POLICY_FORMAT,
+          app: "example",
+          stage: 1,
+          feedUrl: "https://minnex.app/updates/example/minnex-update.json",
+          revocationsUrl: "https://minnex.app/updates/revocations.json",
+          timestampUrl: "https://minnex.app/updates/example/timestamp.json",
+        };
+        const stage0Policy: UpdatePolicyDocument = {
+          ...stage1Policy,
+          stage: 0,
+        };
+        const mockFetch = (async (input: string | URL) => {
+          const url = String(input);
+          if (url === stage1Policy.revocationsUrl) return new Response(docs.revText, { status: 200 });
+          if (url === stage1Policy.timestampUrl) return new Response(docs.tsText, { status: 200 });
+          if (url === stage1Policy.feedUrl) return new Response(docs.feedText, { status: 200 });
+          return new Response("not found", { status: 404 });
+        }) as unknown as typeof fetch;
+
+        // 1. Negative case: Stage 0 policy never sets updater.requestHeaders.
+        {
+          const dir = scratch();
+          const updater = new HeaderTrackingUpdater();
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/example" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage0Policy,
+            signed: {
+              app: "example",
+              policy: stage0Policy,
+              trustAnchors: [fixture.rootAnchor],
+              target: "win-x64",
+              installKind: "nsis",
+              fetch: mockFetch,
+            },
+            now: () => baseNow,
+          });
+          ctrl.start();
+          expect(await ctrl.checkNow()).toEqual({ status: "off" });
+          expect(updater.downloadCalls).toBe(0);
+          expect(updater.requestHeaders).toBeUndefined();
+        }
+
+        // 2. Negative case: offlineOnly mode never sets updater.requestHeaders.
+        {
+          const dir = scratch();
+          const updater = new HeaderTrackingUpdater();
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/example" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            offlineOnly: true,
+            signed: {
+              app: "example",
+              policy: stage1Policy,
+              trustAnchors: [fixture.rootAnchor],
+              target: "win-x64",
+              installKind: "nsis",
+              fetch: mockFetch,
+            },
+            now: () => baseNow,
+          });
+          ctrl.start();
+          expect(await ctrl.checkNow()).toEqual({ status: "off" });
+          expect(updater.downloadCalls).toBe(0);
+          expect(updater.requestHeaders).toBeUndefined();
+        }
+
+        // 3. Negative case: provider version mismatch aborts before downloadUpdate() and leaves requestHeaders unset.
+        {
+          const dir = scratch();
+          const updater = new HeaderTrackingUpdater();
+          updater.providerVersion = "0.9.9";
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/example" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            signed: {
+              app: "example",
+              policy: stage1Policy,
+              trustAnchors: [fixture.rootAnchor],
+              target: "win-x64",
+              installKind: "nsis",
+              fetch: mockFetch,
+            },
+            now: () => baseNow,
+          });
+          const res = await ctrl.checkNow();
+          expect(res.status).toBe("error");
+          expect(updater.downloadCalls).toBe(0);
+          expect(updater.requestHeaders).toBeUndefined();
+        }
+
+        // 4. Positive case: authorized signed download leaves requestHeaders unset during checkForUpdates()
+        // and sets { "x-minnex-from-version", "x-minnex-target" } right before downloadUpdate().
+        {
+          const dir = scratch();
+          const updater = new HeaderTrackingUpdater();
+          updater.stagedFileToWrite = path.join(dir, "cache", installerName);
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: "https://minnex.app/updates/example" },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: stage1Policy,
+            signed: {
+              app: "example",
+              policy: stage1Policy,
+              trustAnchors: [fixture.rootAnchor],
+              target: "win-x64",
+              installKind: "nsis",
+              fetch: mockFetch,
+            },
+            now: () => baseNow,
+          });
+          expect(await ctrl.checkNow()).toEqual({ status: "ready", version: "0.9.3" });
+          expect(updater.downloadCalls).toBe(1);
+          expect(updater.headersDuringCheck).toBeUndefined();
+          expect(updater.headersDuringDownload).toEqual({
+            "x-minnex-from-version": "0.9.2",
+            "x-minnex-target": "win-x64",
+          });
+          expect(updater.requestHeaders).toEqual({
+            "x-minnex-from-version": "0.9.2",
+            "x-minnex-target": "win-x64",
+          });
+
+          // Enabling offlineOnly clears requestHeaders to null.
+          ctrl.setOfflineOnly(true);
+          expect(updater.requestHeaders).toBeNull();
+        }
+
+        // 5. End-to-end integration with real electron-updater (NsisUpdater) over a local HTTP server:
+        // verifies actual wire headers on minnex-update.json, latest.yml, and the downloaded .exe binary.
+        {
+          const wireRequests: Array<{ pathname: string; headers: http.IncomingHttpHeaders }> = [];
+          localServer = createServer((req, res) => {
+            const url = new URL(req.url ?? "/", "http://127.0.0.1");
+            wireRequests.push({ pathname: url.pathname, headers: req.headers });
+
+            if (url.pathname === "/updates/revocations.json") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(docs.revText);
+              return;
+            }
+            if (url.pathname === "/updates/example/timestamp.json") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(docs.tsText);
+              return;
+            }
+            if (url.pathname === "/updates/example/minnex-update.json") {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(docs.feedText);
+              return;
+            }
+            if (
+              url.pathname === "/updates/example/latest.yml" ||
+              url.pathname === "/updates/example/latest-linux.yml" ||
+              url.pathname === "/updates/example/latest-mac.yml"
+            ) {
+              const sha512 = digest512(installerBytes);
+              res.writeHead(200, { "content-type": "text/yaml" });
+              res.end(
+                `version: 0.9.3\nfiles:\n  - url: ${installerName}\n    sha512: ${sha512}\n    size: ${installerBytes.length}\npath: ${installerName}\nsha512: ${sha512}\nreleaseDate: '2027-01-12T10:00:00.000Z'\n`,
+              );
+              return;
+            }
+            if (url.pathname === `/updates/example/${installerName}`) {
+              res.writeHead(200, { "content-length": String(installerBytes.length) });
+              res.end(installerBytes);
+              return;
+            }
+            res.writeHead(404);
+            res.end("not found");
+          });
+
+          const host = await new Promise<string>((resolve) => {
+            localServer!.listen(0, "127.0.0.1", () => {
+              resolve(`127.0.0.1:${(localServer!.address() as AddressInfo).port}`);
+            });
+          });
+
+          const dir = scratch();
+          const updater = await realUpdater("0.9.2", path.join(dir, "cache"));
+          const loopbackPolicy: UpdatePolicyDocument = {
+            format: UPDATE_POLICY_FORMAT,
+            app: "example",
+            stage: 1,
+            feedUrl: `http://${host}/updates/example/minnex-update.json`,
+            revocationsUrl: `http://${host}/updates/revocations.json`,
+            timestampUrl: `http://${host}/updates/example/timestamp.json`,
+          };
+          const ctrl = new UpdateController({
+            updater,
+            feed: { provider: "generic", url: `http://${host}/updates/example` },
+            version: "0.9.2",
+            settingsFile: path.join(dir, "updates.json"),
+            policy: loopbackPolicy,
+            signed: {
+              app: "example",
+              policy: loopbackPolicy,
+              trustAnchors: [fixture.rootAnchor],
+              target: "win-x64",
+              installKind: "nsis",
+              allowLoopbackHttp: true,
+            },
+            now: () => baseNow,
+          });
+
+          expect(await ctrl.checkNow()).toEqual({ status: "ready", version: "0.9.3" });
+
+          const revReq = wireRequests.find((r) => r.pathname === "/updates/revocations.json");
+          const tsReq = wireRequests.find((r) => r.pathname === "/updates/example/timestamp.json");
+          const feedReq = wireRequests.find((r) => r.pathname === "/updates/example/minnex-update.json");
+          const ymlReq = wireRequests.find((r) => r.pathname.endsWith(".yml"));
+          const exeReq = wireRequests.find((r) => r.pathname.endsWith(`/${installerName}`));
+
+          expect(revReq?.headers["x-minnex-version"]).toBeUndefined();
+          expect(tsReq?.headers["x-minnex-version"]).toBeUndefined();
+          expect(feedReq?.headers["x-minnex-version"]).toBe("0.9.2");
+          expect(feedReq?.headers["x-minnex-target"]).toBe("win-x64");
+          expect(feedReq?.headers["x-minnex-initial"]).toBe("1");
+          expect(ymlReq?.headers["x-minnex-from-version"]).toBeUndefined();
+          expect(ymlReq?.headers["x-minnex-target"]).toBeUndefined();
+          expect(exeReq?.headers["x-minnex-from-version"]).toBe("0.9.2");
+          expect(exeReq?.headers["x-minnex-target"]).toBe("win-x64");
+        }
+      } finally {
+        localServer?.close();
+        fixture.cleanup();
       }
     },
   );
