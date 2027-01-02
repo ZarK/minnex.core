@@ -1410,13 +1410,25 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
     expect(isExecutableArtifactFilename("lgpl-sources-1.0.0.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("ffmpeg_lgpl_1.0.0.tgz")).toBe(false);
+    expect(isExecutableArtifactFilename("libvips-source-8.18.3.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("ffmpeg-lgpl-source-7.1.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("libraw-lgpl-source-0.21.3.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("foo-sources-1.2.3-rc.1.tar.gz")).toBe(false);
+    expect(isExecutableArtifactFilename("foo-source-1.2.3.tar.bz2")).toBe(false);
+    expect(isExecutableArtifactFilename("foo-source-1.2.3.tar.xz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-sources.tar.gz")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Study-1.0.0-source.zip")).toBe(false);
     expect(isExecutableArtifactFilename("PKGBUILD")).toBe(false);
     expect(isExecutableArtifactFilename("latest-mac.yml")).toBe(false);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip.blockmap")).toBe(false);
 
-    // Executable formats (including rogue executables or platform-tuple archives containing "lgpl" in their name) MUST return true!
+    // Executable formats (including rogue archives or platform-tuple archives containing "lgpl"/"source" in their name) MUST return true!
+    expect(isExecutableArtifactFilename("minnex-source-0.9.8-linux-x64.tar.gz")).toBe(true);
+    expect(isExecutableArtifactFilename("minnex-source-tool-0.9.8-linux-x64.tar.gz")).toBe(true);
+    expect(isExecutableArtifactFilename("minnex-source-0.9.8-x64-linux.tar.gz")).toBe(true);
+    expect(isExecutableArtifactFilename("minnex-source-0.9.8.pkg.tar.zst")).toBe(true);
+    expect(isExecutableArtifactFilename("rogue-payload-1.0.0.tar.gz")).toBe(true);
+    expect(isExecutableArtifactFilename("libvips-source-unversioned.tar.gz")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.dmg")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-macos-arm64.zip")).toBe(true);
     expect(isExecutableArtifactFilename("Minnex.Photos-1.0.0-lgpl-macos-arm64.zip")).toBe(true);
@@ -1848,6 +1860,138 @@ describe("Multi-package SHA256SUMS.txt (additionalArtifacts, collectSiblingRelea
           custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
         }),
       ).rejects.toThrow(/Undeclared executable artifact "evil\.exe"/);
+    },
+    20_000,
+  );
+
+  it.runIf(HAS_NATIVE_PQC)(
+    "signReleaseFeed with includeSiblingArtifacts: true succeeds cleanly when SHA256SUMS.txt includes versioned source tarballs (libvips-source-8.18.3.tar.gz) while rejecting rogue tarballs",
+    async () => {
+      const dir = scratch("minnex-versioned-src-");
+      const keysDir = path.join(dir, "keys");
+      const coldPass = "cold-root-vsrc-passphrase-1";
+      const relPass = "release-vsrc-passphrase-2";
+      const provisioned = provisionUpdateKeys({
+        outDir: keysDir,
+        rootKeyId: "root-2027-v1",
+        releaseKeyId: "release-2027-v1",
+        coldRootVaultPassphrase: coldPass,
+        releaseVaultPassphrase: relPass,
+        scryptN: 16384,
+      });
+
+      const now = new Date();
+      const artifactsDir = path.join(dir, "release-098");
+      mkdirSync(artifactsDir, { recursive: true });
+      const baseUrl = "https://minnex.app/updates/photos/download/0.9.8";
+
+      const checksumLines: string[] = [];
+      const writeReleaseFile = (filename: string, contents: string): { sizeBytes: number; sha256: string } => {
+        const buf = Buffer.from(contents, "utf8");
+        writeFileSync(path.join(artifactsDir, filename), buf);
+        const sha256 = createHash("sha256").update(buf).digest("hex");
+        checksumLines.push(`${sha256}  ${filename}`);
+        return { sizeBytes: buf.length, sha256 };
+      };
+
+      const winExe = writeReleaseFile("Minnex.Photos-0.9.8-windows-x64.exe", "MZ-photos-0.9.8-win-x64");
+      const linDeb = writeReleaseFile("Minnex.Photos-0.9.8-linux-x64.deb", "DEB-photos-0.9.8-linux-x64");
+      // Versioned LGPL / third-party source tarballs shipped alongside release binaries in SHA256SUMS.txt.
+      writeReleaseFile("libvips-source-8.18.3.tar.gz", "GZIP-libvips-source-8.18.3");
+      writeReleaseFile("ffmpeg-lgpl-source-7.1.tar.gz", "GZIP-ffmpeg-lgpl-source-7.1");
+      writeReleaseFile("libraw-lgpl-source-0.21.3.tar.gz", "GZIP-libraw-lgpl-source-0.21.3");
+
+      const sha256SumsText = `${checksumLines.join("\n")}\n`;
+      const manifest098: ReleaseManifest = {
+        format: RELEASE_MANIFEST_FORMAT,
+        app: "photos",
+        version: "0.9.8",
+        channel: "latest",
+        releasedAt: now.toISOString(),
+        category: "recommended",
+        platforms: ["all"],
+        summary: "Ships updated RAW and HEIF image decoding libraries.",
+        wireProtocolVersion: 2,
+      };
+      const unsignedFeed098: Omit<UpdateFeedDocumentUnsigned, "signingCert" | "feedSequence" | "expiresAt"> = {
+        format: UPDATE_FEED_FORMAT,
+        app: "photos",
+        publishedAt: now.toISOString(),
+        revocationsUrl: "https://minnex.app/updates/revocations.json",
+        channels: {
+          latest: {
+            version: "0.9.8",
+            artifacts: {
+              "win-x64:nsis": {
+                filename: "Minnex.Photos-0.9.8-windows-x64.exe",
+                url: `${baseUrl}/Minnex.Photos-0.9.8-windows-x64.exe`,
+                sizeBytes: winExe.sizeBytes,
+                sha256: winExe.sha256,
+              },
+            },
+          },
+        },
+        releases: [manifest098],
+      };
+      const provenance098: ReleaseProvenanceSpec = {
+        repo: "ZarK/minnex.photos",
+        commit: "b".repeat(40),
+        tag: "v0.9.8",
+        workflow: "ZarK/minnex.photos/.github/workflows/desktop-release.yml",
+      };
+      const revRawBytes = readFileSync(provisioned.files.revocations);
+
+      const attestedFiles: string[] = [];
+      const signed = await signReleaseFeed({
+        unsignedFeed: unsignedFeed098,
+        expectedReleaseManifest: manifest098,
+        sha256SumsText,
+        artifactsDir,
+        revocations: revRawBytes,
+        minFeedSequence: 1,
+        provenance: provenance098,
+        provenanceVerifier: async ({ artifactPaths }) => {
+          attestedFiles.push(...artifactPaths.map((p) => path.basename(p)));
+        },
+        includeSiblingArtifacts: true,
+        downloadBaseUrl: baseUrl,
+        trustAnchors: [provisioned.rootAnchor],
+        now,
+        custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+      });
+
+      expect(signed.feed.channels.latest.additionalArtifacts?.map((a) => a.filename)).toEqual([
+        "Minnex.Photos-0.9.8-linux-x64.deb",
+      ]);
+      expect(signed.feed.channels.latest.additionalArtifacts?.[0]?.sha256).toBe(linDeb.sha256);
+      expect(attestedFiles.sort()).toEqual([
+        "Minnex.Photos-0.9.8-linux-x64.deb",
+        "Minnex.Photos-0.9.8-windows-x64.exe",
+      ]);
+      expect(verifyFeed(signed.feed, { expectedApp: "photos", trustAnchors: [provisioned.rootAnchor], now }).ok).toBe(
+        true,
+      );
+
+      // Rogue non-source tarball in SHA256SUMS.txt MUST still fail closed!
+      writeFileSync(path.join(artifactsDir, "rogue-payload-1.0.0.tar.gz"), "TGZ-rogue-payload");
+      const rogueSha = createHash("sha256").update("TGZ-rogue-payload").digest("hex");
+      await expect(
+        signReleaseFeed({
+          unsignedFeed: unsignedFeed098,
+          expectedReleaseManifest: manifest098,
+          sha256SumsText: `${sha256SumsText}${rogueSha}  rogue-payload-1.0.0.tar.gz\n`,
+          artifactsDir,
+          revocations: revRawBytes,
+          minFeedSequence: 1,
+          provenance: provenance098,
+          provenanceVerifier: async () => {},
+          includeSiblingArtifacts: true,
+          downloadBaseUrl: baseUrl,
+          trustAnchors: [provisioned.rootAnchor],
+          now,
+          custody: { offlineVaultPath: provisioned.files.releaseVault, passphrase: relPass },
+        }),
+      ).rejects.toThrow(/Undeclared executable artifact "rogue-payload-1\.0\.0\.tar\.gz"/);
     },
     20_000,
   );
